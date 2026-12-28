@@ -1587,10 +1587,13 @@ m_safe_root() {
     local r="${1:-}"
     case "$r" in
         ""|"/"|"/root"|"/etc"|"/usr"|"/opt"|"/home"|"/var"|"/tmp") return 1 ;;
+        # 系统目录下的子目录也不许整删 (安装目录不该在这些地方)
+        /etc/*|/usr/*|/bin/*|/sbin/*|/boot/*|/proc/*|/sys/*|/dev/*) return 1 ;;
     esac
     [[ "$r" == /* ]] || return 1
-    # 至少三级深度, 且目录里要有本项目痕迹
-    [[ $(awk -F/ '{print NF}' <<<"$r") -ge 4 ]] || return 1
+    # 至少两级深度 (/tmp/<名>、/opt/<名> 这类隔离/第二实例目录要能卸载;
+    # awk NF 含首个空字段, 两级路径 NF=3), 且目录里要有本项目痕迹
+    [[ $(awk -F/ '{print NF}' <<<"$r") -ge 3 ]] || return 1
     [[ -e "$r/src/server.sh" || -e "$r/src/client.sh" || -e "$r/mihomo" || -d "$r/conf" ]] || return 1
     return 0
 }

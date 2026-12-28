@@ -1766,6 +1766,10 @@ _cli_uninstall_all() {
 EOF
     local a; read -r a
     [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    # 与服务端同闸: 路径可疑就拒绝整删, 不靠调用方自觉
+    if declare -F m_safe_root >/dev/null 2>&1 && ! m_safe_root "$CLI_ROOT"; then
+        print_error "拒绝删除可疑路径: $CLI_ROOT"; return 1
+    fi
 
     # 传空串就跳过 —— cli_uninstall 已按 unit 归属做过校验
     [[ -n "$svc" ]]   && _cli_uninstall_unit "$svc"
