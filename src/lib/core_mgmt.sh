@@ -402,7 +402,7 @@ m_repo_mirrors() {   # 输出 install.sh 里同一条链, 一行一个 base
     printf '%s\n' \
         "https://ghproxy.net/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main" \
         "https://gh-proxy.com/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main" \
-        "${REPO_PROXY:-https://cfgithub.gw2333.workers.dev/https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/main}" \
+        "${REPO_PROXY:-https://cfgithub.gw2333.workers.dev/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main}" \
         "https://cdn.jsdelivr.net/gh/mi1314cat/mihomo-panel@main" \
         "https://fastly.jsdelivr.net/gh/mi1314cat/mihomo-panel@main"
 }

@@ -31,7 +31,7 @@
 ## 安装
 
 ```bash
-bash <(curl -fsSL https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main/install.sh)
 ```
 
 一条命令即可，按提示选择服务端、客户端或两者。

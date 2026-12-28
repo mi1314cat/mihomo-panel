@@ -7,7 +7,7 @@ Mihomo（Clash.Meta）管理项目：服务端建节点 + 客户端拉分享导�
 一条一键命令，进去选服务端、客户端或两者：
 
 ```bash
-bash <(curl -fsSL https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main/install.sh)
 ```
 
 非交互（其他项目调用）：`install.sh server|client`，可加 `--noninteractive/--yes`、`--local <dir>` 本地源。

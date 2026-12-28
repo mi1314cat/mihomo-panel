@@ -10,7 +10,7 @@
 # =============================================================
 set -uo pipefail
 
-REPO_RAW="${REPO_RAW:-https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/main}"
+REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main}"
 
 # 镜像链: 国内机器经常连不上 github.com, 单个镜像又不够稳, 所以按顺序全试一遍。
 # 每个前缀后面直接拼 <相对路径> 即可, 结构一致。
@@ -23,7 +23,7 @@ REPO_RAW="${REPO_RAW:-https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/m
 REPO_MIRRORS=(
     "https://ghproxy.net/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main"
     "https://gh-proxy.com/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main"
-    "${REPO_PROXY:-https://cfgithub.gw2333.workers.dev/https://github.com/mi1314cat/mihomo-panel/raw/refs/heads/main}"
+    "${REPO_PROXY:-https://cfgithub.gw2333.workers.dev/https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main}"
     "https://cdn.jsdelivr.net/gh/mi1314cat/mihomo-panel@main"
     "https://fastly.jsdelivr.net/gh/mi1314cat/mihomo-panel@main"
 )
