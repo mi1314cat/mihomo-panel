@@ -679,6 +679,137 @@ def cmd_node_del(env, a, yes):
     d = del_node(env, a.target)
     return EXIT_OK, d, f"已删除 {d['deleted']}"
 
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+def cmd_capabilities(env, a):
+    cmds = {
+        "status": {"supported": True},
+        "catalog": {"supported": True},
+        "node.add": {"supported": True},
+        "node.del": {"supported": True},
+        "share.create": {"supported": True},
+        "share.list": {"supported": True},
+        "server.node.set-endpoint": {
+            "supported": True,
+            "note": "只改客户端产物 proxies 的 server/port/sni/host（Argo 隧道域名），"
+                    "不改 listener 监听；仅 vless/vmess/trojan + ws/xhttp/grpc，"
+                    "Reality/UDP/裸 TCP 明确 unsupported"},
+    }
+    return EXIT_OK, {"project": "mihomo", "commands": cmds}, \
+        json.dumps(cmds, ensure_ascii=False, indent=2)
+
+def cmd_node_set_endpoint(env, a):
+    """Argo attach 契约：把节点客户端可见端点改到隧道域名。
+
+    按 proxy name / 片段名（如 vless-01）/ 片段文件名定位
+    out/*_client-*.yaml，只改其中 proxies 的 server/port/
+    servername|sni/ws Host/xhttp download-settings；listener
+    片段与服务端监听不动，因此不重启服务。
+    """
+    name = getattr(a, "name", None) or getattr(a, "target", None)
+    if not name:
+        raise CliError(EXIT_USAGE, "set-endpoint 需要 --name <节点名|片段名>")
+    server = (getattr(a, "server", None) or "").strip().lower()
+    sni = (getattr(a, "sni", None) or server).strip().lower()
+    port = int(getattr(a, "port", None) or 443)
+    if not _DOMAIN_RE.match(server):
+        raise CliError(EXIT_USAGE,
+                       f"--server 必须是域名形态（无 scheme/路径/端口，非 IP）: {server}")
+    if not _DOMAIN_RE.match(sni):
+        raise CliError(EXIT_USAGE, f"--sni 必须是域名形态: {sni}")
+    if not (1 <= port <= 65535):
+        raise CliError(EXIT_USAGE, f"非法端口: {port}")
+    ensure_dirs(env)
+    frag_stems = {Path(r["fragment"]).stem: r for r in list_nodes(env)}
+    frag_names = {r["name"] for r in frag_stems.values() if r.get("name")}
+    target_file = None
+    target_doc = None
+    target_proxy = None
+    for f in sorted(glob.glob(str(env.out / "*_client-*.yaml"))):
+        text = Path(f).read_text(errors="ignore")
+        try:
+            doc = yaml.safe_load(text)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for p in doc.get("proxies") or []:
+            if not isinstance(p, dict):
+                continue
+            m_idx = re.search(r"_client-(\d+)\.yaml$", Path(f).name)
+            frag_stem = (f"{Path(f).name.split('_', 1)[0]}-{m_idx.group(1)}"
+                         if m_idx else "")
+            stem_match = frag_stem in frag_stems and \
+                name in (frag_stem, frag_stem + ".yaml")
+            if p.get("name") == name or stem_match:
+                target_file, target_doc, target_proxy = Path(f), doc, p
+                break
+        if target_proxy is not None:
+            break
+    if target_proxy is None:
+        if name in frag_names or name in frag_stems:
+            raise CliError(EXIT_NOT_FOUND,
+                           f"节点 {name} 存在但客户端产物缺失，无法改端点")
+        raise CliError(EXIT_NOT_FOUND, f"节点不存在: {name}")
+    proto = target_proxy.get("type")
+    network = target_proxy.get("network") or "tcp"
+    if (proto not in ("vless", "vmess", "trojan")
+            or network not in ("ws", "xhttp", "grpc")
+            or target_proxy.get("reality-opts")):
+        raise CliError(
+            EXIT_CONFLICT,
+            f"节点 {name}（{proto}+{network}）不能进 Argo 隧道：隧道只转发 "
+            "vless/vmess/trojan 的 ws/xhttp/grpc，Reality/UDP/裸 TCP 请走直连",
+            {"unsupported": True, "name": name, "type": proto,
+             "network": network})
+    prev = {"server": target_proxy.get("server"),
+            "port": target_proxy.get("port"),
+            "sni": target_proxy.get("servername") or target_proxy.get("sni")}
+    follow = {v for v in (prev["server"], prev["sni"]) if v}
+    target_proxy["server"] = server
+    target_proxy["port"] = port
+    if proto in ("vless", "vmess"):
+        target_proxy["servername"] = sni
+        target_proxy.pop("sni", None)
+    else:
+        target_proxy["sni"] = sni
+    ws = target_proxy.get("ws-opts")
+    if isinstance(ws, dict) and isinstance(ws.get("headers"), dict) \
+            and ws["headers"].get("Host") in follow:
+        ws["headers"]["Host"] = sni
+    xhttp = target_proxy.get("xhttp-opts")
+    if isinstance(xhttp, dict):
+        if xhttp.get("host") in follow:
+            xhttp["host"] = sni
+        dl = xhttp.get("download-settings")
+        if isinstance(dl, dict):
+            if dl.get("server") in follow:
+                dl["server"] = server
+            if dl.get("port") == prev["port"]:
+                dl["port"] = port
+            if dl.get("servername") in follow:
+                dl["servername"] = sni
+    # 保留文件头注释（# mhcli-id 等是 list/删除的定位依据）
+    header = "".join(line for line in
+                     target_file.read_text(errors="ignore").splitlines(True)
+                     if line.startswith("#"))
+    backup = target_file.read_bytes()
+    try:
+        target_file.write_text(
+            header + yaml.safe_dump(target_doc, sort_keys=False,
+                                    allow_unicode=True))
+    except Exception as e:
+        target_file.write_bytes(backup)
+        raise CliError(EXIT_FAIL, f"写客户端产物失败，已回滚: {e}")
+    data = {"name": target_proxy.get("name"), "type": proto,
+            "network": network, "server": server, "sni": sni, "port": port,
+            "previous": prev, "product": str(target_file),
+            "server_config_changed": False, "restarted": False,
+            "share_refresh_required": True}
+    return EXIT_OK, data, (f"已把节点 {name} 客户端端点改为 {server}:{port}"
+                           f"（sni={sni}）；服务端监听未改、未重启")
+
 def cmd_batch(env, a, yes):
     if sum(bool(x) for x in (a.select, a.recommended, a.all)) != 1:
         raise CliError(EXIT_USAGE, "--select / --recommended / --all 只能选一个")
@@ -990,6 +1121,7 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="mihomo_cli", description="mihomo-panel 非交互契约")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("catalog"); sub.add_parser("status"); sub.add_parser("validate")
+    sub.add_parser("capabilities")
     sub.add_parser("init")
     def node_opts(p):
         p.add_argument("--host", default=""); p.add_argument("--dest", default="")
@@ -1005,6 +1137,12 @@ def build_parser():
     q = ns.add_parser("add"); q.add_argument("id"); node_opts(q)
     ns.add_parser("list")
     q = ns.add_parser("del"); q.add_argument("target")
+    q = ns.add_parser("set-endpoint")
+    q.add_argument("target", nargs="?")
+    q.add_argument("--name", default="")
+    q.add_argument("--server", required=True)
+    q.add_argument("--sni", default="")
+    q.add_argument("--port", type=int, default=443)
     p = sub.add_parser("batch"); node_opts(p)
     p.add_argument("--select", default=""); p.add_argument("--recommended", action="store_true")
     p.add_argument("--all", action="store_true"); p.add_argument("--dry-run", action="store_true")
@@ -1034,7 +1172,8 @@ def main(argv=None):
     env = Env()
     try:
         a = build_parser().parse_args(argv)
-        if a.cmd == "catalog": code, data, text = cmd_catalog(env, a)
+        if a.cmd == "capabilities": code, data, text = cmd_capabilities(env, a)
+        elif a.cmd == "catalog": code, data, text = cmd_catalog(env, a)
         elif a.cmd == "status": code, data, text = cmd_status(env, a)
         elif a.cmd == "validate": code, data, text = cmd_validate(env, a)
         elif a.cmd == "init":
@@ -1042,6 +1181,8 @@ def main(argv=None):
         elif a.cmd == "node":
             if a.action == "add": code, data, text = cmd_node_add(env, a)
             elif a.action == "list": code, data, text = cmd_node_list(env, a)
+            elif a.action == "set-endpoint":
+                code, data, text = cmd_node_set_endpoint(env, a)
             else: code, data, text = cmd_node_del(env, a, yes)
         elif a.cmd == "batch": code, data, text = cmd_batch(env, a, yes)
         elif a.cmd == "share": code, data, text = cmd_share(env, a, yes)

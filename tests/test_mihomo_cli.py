@@ -56,5 +56,71 @@ class Contract(unittest.TestCase):
         ]}, r, "t")
         self.assertGreaterEqual(len(r.errors), 3, r.errors)
 
+    def _fixture_node(self, proxy):
+        srv = Path(self.tmp) / "srv"
+        (srv / "conf" / "config.d").mkdir(parents=True)
+        (srv / "out").mkdir(parents=True)
+        (srv / "conf" / "config.d" / "vless-01.yaml").write_text(
+            "# mhcli-id: vless-ws\n# mhcli-risk: low\n"
+            "listeners:\n- name: m-vless-ws-22021\n  type: vless\n"
+            "  listen: 0.0.0.0\n  port: 22021\n")
+        import yaml
+        (srv / "out" / "vless_vless-ws_client-01.yaml").write_text(
+            "# mhcli-id: vless-ws\n# mhcli-risk: low\n"
+            + yaml.safe_dump({"proxies": [proxy]}, sort_keys=False))
+        return srv
+
+    def test_capabilities_and_set_endpoint_ws(self):
+        r = run(["--json", "capabilities"], self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        cmds = json.loads(r.stdout)["data"]["commands"]
+        self.assertTrue(cmds["server.node.set-endpoint"]["supported"])
+        srv = self._fixture_node({
+            "name": "m-vless-ws-22021", "type": "vless",
+            "server": "198.51.100.10", "port": 22021, "udp": True,
+            "uuid": "00000000-0000-4000-8000-000000000001",
+            "tls": True, "servername": "origin.example.com",
+            "network": "ws",
+            "ws-opts": {"path": "/ws",
+                        "headers": {"Host": "origin.example.com"}}})
+        frag_before = (srv / "conf" / "config.d" / "vless-01.yaml").read_text()
+        r = run(["--json", "node", "set-endpoint", "--name", "vless-01",
+                 "--server", "tunnel.example.com",
+                 "--sni", "tunnel.example.com", "--port", "443"], self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)["data"]
+        self.assertFalse(data["server_config_changed"])
+        self.assertEqual(
+            (srv / "conf" / "config.d" / "vless-01.yaml").read_text(),
+            frag_before)
+        import yaml
+        text = (srv / "out" / "vless_vless-ws_client-01.yaml").read_text()
+        self.assertIn("# mhcli-id: vless-ws", text)  # 文件头保留
+        p = yaml.safe_load(text)["proxies"][0]
+        self.assertEqual(p["server"], "tunnel.example.com")
+        self.assertEqual(p["port"], 443)
+        self.assertEqual(p["servername"], "tunnel.example.com")
+        self.assertEqual(p["ws-opts"]["headers"]["Host"],
+                         "tunnel.example.com")
+
+    def test_set_endpoint_refuses_reality_and_missing(self):
+        self._fixture_node({
+            "name": "m-vless-ws-22021", "type": "vless",
+            "server": "198.51.100.10", "port": 22021,
+            "uuid": "00000000-0000-4000-8000-000000000001",
+            "network": "tcp",
+            "reality-opts": {"public-key": "x", "short-id": "ab"}})
+        r = run(["--json", "node", "set-endpoint",
+                 "--name", "m-vless-ws-22021",
+                 "--server", "tunnel.example.com"], self.env)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertTrue(json.loads(r.stdout)["data"]["unsupported"])
+        r = run(["--json", "node", "set-endpoint", "--name", "nope",
+                 "--server", "tunnel.example.com"], self.env)
+        self.assertEqual(r.returncode, 4)
+        r = run(["--json", "node", "set-endpoint", "--name", "x",
+                 "--server", "198.51.100.10"], self.env)
+        self.assertEqual(r.returncode, 2)
+
 if __name__ == "__main__":
     unittest.main()
