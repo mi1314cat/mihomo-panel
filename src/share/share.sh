@@ -289,7 +289,10 @@ share_create() {
     token="$tok"
 
     printf '%s' "$addr" > "$SRV_OUT/share_addr.txt"
-    printf 'http://%s:%s/share/%s\n' "$(_share_host "$addr")" "$(_share_port)" "$token" > "$SRV_OUT/share_tag-$TAG.txt"
+    local _pub=""; _pub=$(python3 "$SHARE_CLIENT" public-base 2>/dev/null)
+    local _link
+    if [[ -n "$_pub" ]]; then _link="$_pub/share/$token"; else _link="http://$(_share_host "$addr"):$(_share_port)/share/$token"; fi
+    printf '%s\n' "$_link" > "$SRV_OUT/share_tag-$TAG.txt"
 
     print_ok "已生成分享链接"
     printf '  地址    : %s\n' "$addr"
@@ -305,7 +308,7 @@ share_create() {
     else
         printf '  有效期至: %s\n' "$(date -d "@$exp_s" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '?')"
     fi
-    printf '\n  链接:\n    \033[1mhttp://%s:%s/share/%s\033[0m\n\n' "$(_share_host "$addr")" "$(_share_port)" "$token"
+    printf '\n  链接:\n    \033[1m%s\033[0m\n\n' "$_link"
 
     # ★ 链接打印出来了, 但**没人保证它真的能访问**。
     #   安装分享服务是**另一个菜单项** (share_service_install), 用户完全可以
