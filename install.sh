@@ -76,6 +76,52 @@ err()  { printf "${RED}[Error]${RESET} %s\n" "$1"; }
 warn() { printf "${YELLOW}[Warn]${RESET} %s\n" "$1"; }
 die()  { err "$1"; exit 1; }
 
+# ---------- /root/catmi 统一布局: 旧路径迁移 + 软链兼容 ----------
+# 服务端 /root/catmi/mihomo、客户端 /root/catmi/mihomo-client (本仓历来如此);
+# 统一布局后旧入口 /opt/mihomo、/opt/mihomo-client 留软链指回新根, 老脚本/
+# PCC/书签不失效。旧路径是真实目录且新根为空 -> 整目录迁移 (配置不丢) 再软链;
+# 双边都有内容 -> 不合并、不覆盖, 只告警留人工处理。自定义根 (隔离/第二实例)
+# 默认不碰真实旧路径, 除非显式 MIHOMO_OLD_SRV/MIHOMO_OLD_CLI 指定 (测试注入)。
+catmi_compat() { # $1=新根 $2=默认新根 $3=旧路径 $4=旧路径是否显式指定
+    local root="$1" def="$2" old="$3" explicit="${4:-}"
+    [[ -n "$old" && "$old" != "$root" ]] || return 0
+    if [[ "$root" != "$def" && -z "$explicit" ]]; then
+        return 0
+    fi
+    if [[ "$root" == "$def" ]]; then
+        mkdir -p /root/catmi 2>/dev/null && chmod o+x /root /root/catmi 2>/dev/null
+    fi
+    if [[ -L "$old" ]]; then
+        [[ "$(readlink "$old")" == "$root" ]] || \
+            warn "旧路径 $old 是指向 $(readlink "$old") 的软链, 未改动"
+        return 0
+    fi
+    if [[ -d "$old" ]]; then
+        if [[ ! -e "$root" ]] || [[ -z "$(ls -A "$root" 2>/dev/null)" ]]; then
+            mkdir -p "$(dirname "$root")" || return 0
+            rmdir "$root" 2>/dev/null
+            if mv "$old" "$root" 2>/dev/null; then
+                ln -s "$root" "$old" 2>/dev/null
+                say "已迁移旧目录 $old -> $root (旧路径留软链兼容)"
+            else
+                warn "旧目录 $old 迁移失败, 未改动"
+            fi
+        else
+            warn "旧目录 $old 与 $root 都有内容, 不自动合并; 旧目录原样保留"
+        fi
+        return 0
+    fi
+    [[ -e "$old" ]] && { warn "旧路径 $old 已存在且非目录, 未改动"; return 0; }
+    if [[ -d "$root" ]]; then
+        ln -s "$root" "$old" 2>/dev/null && say "旧路径兼容软链: $old -> $root" \
+            || warn "旧路径软链 $old 创建失败 (不影响使用)"
+        chmod 750 "$root" 2>/dev/null
+    fi
+    return 0
+}
+catmi_compat_srv() { catmi_compat "$SRV_ROOT" /root/catmi/mihomo "${MIHOMO_OLD_SRV:-/opt/mihomo}" "${MIHOMO_OLD_SRV:-}"; }
+catmi_compat_cli() { catmi_compat "$CLI_ROOT" /root/catmi/mihomo-client "${MIHOMO_OLD_CLI:-/opt/mihomo-client}" "${MIHOMO_OLD_CLI:-}"; }
+
 
 # 失效代理变量自愈: 历史遗留 http_proxy 指向已停端口时 curl 全走死代理,
 # 一键第一步就挂。显式设置也要验活: TCP 连不上摘除回落直连/镜像/探测,
@@ -473,6 +519,7 @@ banner() {
 install_server() {
     export MIHOMO_INSTALL_ROLE=server
     banner "服务端安装"
+    catmi_compat_srv
     ensure_yaml
     fetch_repo "$SRV_ROOT" || die "面板文件下载失败"
 
@@ -485,6 +532,7 @@ install_server() {
     }
     chmod +x "$SRV_ROOT/src/server.sh"
 
+    catmi_compat_srv
     ok "服务端安装完成"
     printf '\n  启动面板:\n    \033[1mbash %s/src/server.sh\033[0m\n\n' "$SRV_ROOT"
 }
@@ -492,6 +540,7 @@ install_server() {
 install_client() {
     export MIHOMO_INSTALL_ROLE=client
     banner "客户端安装"
+    catmi_compat_cli
     ensure_yaml
     fetch_repo "$CLI_ROOT" || die "面板文件下载失败"
 
@@ -505,6 +554,7 @@ install_client() {
     chmod +x "$CLI_ROOT/src/client.sh"
 
     # 客户端的配置目录名与服务端一致 (core_install.sh 统一用 conf/)
+    catmi_compat_cli
     ok "客户端安装完成"
     printf '\n  启动面板:\n    \033[1mbash %s/src/client.sh\033[0m\n\n' "$CLI_ROOT"
 }
@@ -744,6 +794,8 @@ auto_update() {
 
 enter_panel() {
     local root="$1" script="$2"
+    [[ "$root" == "$SRV_ROOT" ]] && catmi_compat_srv
+    [[ "$root" == "$CLI_ROOT" ]] && catmi_compat_cli
     [[ -f "$root/src/$script" ]] || { err "面板未就绪, 请手动运行 $root/src/$script"; return 0; }
     printf '\n'
     # 进面板前先自动更新 —— 这样紧接着执行的 server.sh/client.sh 拿到的

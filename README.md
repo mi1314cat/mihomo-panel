@@ -75,7 +75,7 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 ├── out/                    节点分享内容
 └── share/shares/           分享 Token 状态
 
-客户端 /root/catmi/mihomo-client/
+客户端 /root/catmi/mihomo-client/   (旧路径 /opt/mihomo、/opt/mihomo-client 自动软链兼容; 旧真实目录整目录迁移保配置, 双边有内容不合并)
 ├── mihomo
 ├── conf/
 │   ├── config.yaml         自动生成

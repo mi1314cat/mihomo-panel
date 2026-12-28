@@ -10,6 +10,8 @@ Mihomo（Clash.Meta）管理项目：服务端建节点 + 客户端拉分享导�
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main/install.sh || curl --noproxy '*' -fsSL https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main/install.sh)  # 失效代理变量时自动直连兜底
 ```
 
+布局：服务端 `/root/catmi/mihomo`、客户端 `/root/catmi/mihomo-client`；旧路径 `/opt/mihomo`、`/opt/mihomo-client` 安装/进面板时自动软链兼容，旧真实目录整目录迁移保配置（双边有内容不合并只告警），自定义根默认不碰真实旧路径。更新只覆盖 `src/`，`conf/` 配置不丢。
+
 非交互（其他项目调用）：`install.sh server|client`，可加 `--noninteractive/--yes`、`--local <dir>` 本地源。
 
 ## 非交互调用约定
