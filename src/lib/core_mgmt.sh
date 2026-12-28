@@ -322,8 +322,15 @@ _core_warn_missing_unit() {
     esac
 }
 
-core_menu() {   # <安装根目录> <服务名>
+core_menu() {   # <安装根目录> <服务名> [server|client]
     local root="$1" svc="${2:-mihomo}"
+    # 角色必须由调用方显式传: 靠服务名猜 (==mihomo 才是服务端) 在隔离/
+    # 第二实例改了 SRV_SERVICE 时会把服务端误判成客户端, init/uninstall
+    # 就去跑 client.sh 并落到默认客户端目录。未传时才按旧规则兜底。
+    local role="${3:-}"
+    [[ "$role" == "server" || "$role" == "client" ]] || {
+        [[ "$svc" == "mihomo" ]] && role="server" || role="client"
+    }
     local c
     while true; do
         print_title "安装 / 内核管理"
@@ -348,11 +355,13 @@ core_menu() {   # <安装根目录> <服务名>
         c=$(clean_input "$c")
         case "$c" in
             1) if _core_warn_missing_unit "$root" "$svc"; then
-                   if [[ "$svc" == "mihomo" ]]; then
-                     bash "$root/src/server.sh" init \
+                   if [[ "$role" == "server" ]]; then
+                     SRV_ROOT="$root" SRV_SERVICE="$svc" \
+                       bash "$root/src/server.sh" init \
                        || print_error "初始化失败, 见上面输出"
                    else
-                     bash "$root/src/client.sh" init \
+                     CLI_ROOT="$root" CLI_SERVICE="$svc" \
+                       bash "$root/src/client.sh" init \
                        || print_error "初始化失败, 见上面输出"
                    fi
                fi ;;
@@ -363,11 +372,13 @@ core_menu() {   # <安装根目录> <服务名>
             6) core_update_scripts "$root" ;;
             7) # 去掉 2>/dev/null: 现在子命令真的存在了, 卸载过程中的提示
                # (删了哪些 unit、回收了哪些端口) 对用户是有用信息, 不该吞掉。
-               if [[ "$svc" == "mihomo" ]]; then
-                   bash "$root/src/server.sh" uninstall \
+               if [[ "$role" == "server" ]]; then
+                   SRV_ROOT="$root" SRV_SERVICE="$svc" \
+                     bash "$root/src/server.sh" uninstall \
                      || print_warn "请用面板的「卸载服务端」"
                else
-                   bash "$root/src/client.sh" uninstall \
+                   CLI_ROOT="$root" CLI_SERVICE="$svc" \
+                     bash "$root/src/client.sh" uninstall \
                      || print_warn "请用面板的「卸载客户端」"
                fi ;;
             0|q|Q) return 0 ;;

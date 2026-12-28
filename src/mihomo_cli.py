@@ -1032,20 +1032,62 @@ def cmd_uninstall(env, a, yes):
 def cmd_client(env, a, yes):
     croot = env.cli; prov = croot / "conf" / "providers"; prov.mkdir(parents=True, exist_ok=True)
     regf = croot / "subscriptions.json"
-    reg = json.loads(regf.read_text()) if regf.exists() else []
-    def save_reg(): regf.write_text(json.dumps(reg, ensure_ascii=False, indent=2))
+    # subscriptions.json 有两种既有格式: 面板写 {"subscriptions":[{prefix,url,
+    # kind,name}]}, 本 CLI 旧版写 [{name,source}]。两种都要认, 且保存时保持
+    # 原格式 —— 否则面板导入过的机器上 CLI import 直接 AttributeError 崩溃
+    # (实测), 或把面板的登记表改写成它读不懂的形状。
+    try:
+        _raw_reg = json.loads(regf.read_text()) if regf.exists() else []
+    except Exception:
+        _raw_reg = []
+    _panel_reg = isinstance(_raw_reg, dict)
+    if _panel_reg:
+        reg = [r for r in (_raw_reg.get("subscriptions") or [])
+               if isinstance(r, dict)]
+    elif isinstance(_raw_reg, list):
+        reg = [r for r in _raw_reg if isinstance(r, dict)]
+    else:
+        reg = []
+    def _reg_key(r):
+        return r.get("prefix") or r.get("name") or ""
+    def save_reg():
+        data = {"subscriptions": reg} if _panel_reg else reg
+        regf.write_text(json.dumps(data, ensure_ascii=False, indent=2))
     def regen():
         proxies = []
         for f in sorted(prov.glob("*.yaml")):
             d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(f.read_text()))
             proxies += d.get("proxies") or []
         names = [p["name"] for p in proxies]
-        cfg = {"mixed-port": int(os.environ.get("MIHOMO_CLIENT_MIXED_PORT", "7890")),
-               "allow-lan": False, "mode": "rule", "log-level": "info", "ipv6": True,
-               "external-controller": os.environ.get("MIHOMO_CLIENT_CONTROLLER", "127.0.0.1:9090"),
-               "secret": os.environ.get("MIHOMO_CLIENT_SECRET", ""),
+        # 已有配置 (面板生成的) 的端口/控制器/密钥/监听必须保留: 无条件写
+        # 7890/9090/空密钥会把隔离实例撞回现网端口, 且控制器变无认证。
+        # 环境变量显式给出时才覆盖。
+        _old = {}
+        _cfgf = croot / "conf" / "config.yaml"
+        if _cfgf.exists():
+            try:
+                _d = yaml.safe_load(_cfgf.read_text())
+                if isinstance(_d, dict):
+                    _old = _d
+            except Exception:
+                _old = {}
+        def _pick(env_name, key, default):
+            v = os.environ.get(env_name)
+            if v:
+                return v
+            return _old.get(key, default)
+        cfg = {"mixed-port": int(_pick("MIHOMO_CLIENT_MIXED_PORT",
+                                        "mixed-port", 7890)),
+               "allow-lan": _old.get("allow-lan", False),
+               "mode": _old.get("mode", "rule"),
+               "log-level": _old.get("log-level", "info"),
+               "ipv6": _old.get("ipv6", True),
+               "external-controller": _pick("MIHOMO_CLIENT_CONTROLLER",
+                                            "external-controller",
+                                            "127.0.0.1:9090"),
+               "secret": _pick("MIHOMO_CLIENT_SECRET", "secret", ""),
                # 无 fallback-filter/respect-rules: 否则 HTTPS(type65) 被丢, ECH 失效
-               "dns": {"enable": True, "ipv6": True, "enhanced-mode": "fake-ip",
+               "dns": _old.get("dns") or {"enable": True, "ipv6": True, "enhanced-mode": "fake-ip",
                        "fake-ip-range": "198.18.0.1/16",
                        "default-nameserver": ["223.5.5.5", "1.1.1.1"],
                        "nameserver": ["https://dns.alidns.com/dns-query",
@@ -1055,6 +1097,8 @@ def cmd_client(env, a, yes):
                "proxies": proxies,
                "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": names + ["DIRECT"]}],
                "rules": ["MATCH,PROXY"]}
+        if _old.get("bind-address"):
+            cfg["bind-address"] = _old["bind-address"]
         (croot / "conf").mkdir(parents=True, exist_ok=True)
         (croot / "conf" / "config.yaml").write_text(
             yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
@@ -1087,7 +1131,13 @@ def cmd_client(env, a, yes):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
             raise CliError(EXIT_USAGE, "组名只能字母数字 ._-")
         (prov / f"{name}.yaml").write_text(yaml.safe_dump({"proxies": proxies}, sort_keys=False, allow_unicode=True))
-        reg = [r for r in reg if r.get("name") != name] + [{"name": name, "source": a.url or a.file}]
+        reg = [r for r in reg if _reg_key(r) != name]
+        if _panel_reg:
+            reg.append({"prefix": name, "url": a.url or "",
+                        "kind": "http-oneshot" if a.url else "local",
+                        "name": name})
+        else:
+            reg.append({"name": name, "source": a.url or a.file})
         save_reg(); names = regen()
         return EXIT_OK, {"group": name, "proxies": len(proxies), "total": len(names)}, \
             f"已导入 {name}: {len(proxies)} 个节点"
@@ -1108,14 +1158,16 @@ def cmd_client(env, a, yes):
                 p["name"] = a.new + p["name"][len(a.name):]
         new.write_text(yaml.safe_dump(d, sort_keys=False, allow_unicode=True)); old.unlink()
         for r in reg:
-            if r.get("name") == a.name: r["name"] = a.new
+            if _reg_key(r) == a.name:
+                if "prefix" in r: r["prefix"] = a.new
+                r["name"] = a.new
         save_reg(); regen()
         return EXIT_OK, {"renamed": [a.name, a.new]}, f"已改名 {a.name} -> {a.new}（前缀已同步）"
     if a.action == "del":
         if not yes: raise CliError(EXIT_USAGE, "client del 必须 --yes")
         f = prov / f"{a.name}.yaml"
         if not f.exists(): raise CliError(EXIT_NOT_FOUND, a.name)
-        f.unlink(); reg = [r for r in reg if r.get("name") != a.name]; save_reg(); regen()
+        f.unlink(); reg = [r for r in reg if _reg_key(r) != a.name]; save_reg(); regen()
         return EXIT_OK, {"deleted": a.name}, f"已删除 {a.name}"
     raise CliError(EXIT_USAGE, f"未知 client 动作 {a.action}")
 

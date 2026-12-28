@@ -41,6 +41,11 @@ SRC_CACHE="${SRC_CACHE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/mihomo-core.src}"
 
 SRV_ROOT="${SRV_ROOT:-/root/catmi/mihomo}"
 CLI_ROOT="${CLI_ROOT:-/root/catmi/mihomo-client}"
+# 隔离/第二实例: 目录与服务名必须传给紧接着打开的面板, 否则面板按默认
+# 目录运行 —— 装在隔离目录、面板却去操作现网默认实例。
+SRV_SERVICE="${SRV_SERVICE:-mihomo}"
+CLI_SERVICE="${CLI_SERVICE:-mihomo-client}"
+export SRV_ROOT CLI_ROOT SRV_SERVICE CLI_SERVICE
 LOCAL_SRC="${MIHOMO_LOCAL_SRC:-}"
 NONINTERACTIVE=0
 _args=()
@@ -471,7 +476,7 @@ install_server() {
     ensure_yaml
     fetch_repo "$SRV_ROOT" || die "面板文件下载失败"
 
-    INSTALL_DIR="$SRV_ROOT" SERVICE_NAME="${SRV_SERVICE:-mihomo}" \
+    INSTALL_DIR="$SRV_ROOT" SERVICE_NAME="$SRV_SERVICE" \
         bash "$SRV_ROOT/src/core_install.sh" || die "内核安装失败"
 
     # 服务端需要的依赖
@@ -490,7 +495,7 @@ install_client() {
     ensure_yaml
     fetch_repo "$CLI_ROOT" || die "面板文件下载失败"
 
-    INSTALL_DIR="$CLI_ROOT" SERVICE_NAME="${CLI_SERVICE:-mihomo-client}" \
+    INSTALL_DIR="$CLI_ROOT" SERVICE_NAME="$CLI_SERVICE" \
         bash "$CLI_ROOT/src/core_install.sh" || die "内核安装失败"
 
     # fetch_repo 已经按清单拉过了, 这里只是兜底 (与服务端那段保持一致)

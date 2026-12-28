@@ -122,5 +122,40 @@ class Contract(unittest.TestCase):
                  "--server", "198.51.100.10"], self.env)
         self.assertEqual(r.returncode, 2)
 
+
+    def test_client_import_panel_reg_and_config_preserved(self):
+        # 面板写的 subscriptions.json 是 {"subscriptions":[...]} 格式,
+        # CLI import 曾在此崩溃; 且 regen 曾把端口/密钥重置为 7890/空。
+        cli = Path(self.tmp) / "cli"
+        (cli / "conf" / "providers").mkdir(parents=True)
+        (cli / "subscriptions.json").write_text(json.dumps(
+            {"subscriptions": [{"prefix": "oldhash", "url": "https://x/s",
+                                "kind": "http-oneshot", "name": "old"}]}))
+        (cli / "conf" / "config.yaml").write_text(
+            "mixed-port: 17890\nallow-lan: false\nbind-address: 127.0.0.1\n"
+            "external-controller: 127.0.0.1:19091\nsecret: keepme\n")
+        src = Path(self.tmp) / "sub.yaml"
+        src.write_text("proxies:\n- name: n1\n  type: ss\n"
+                       "  server: 198.51.100.10\n  port: 8388\n"
+                       "  cipher: aes-128-gcm\n  password: pw\n")
+        r = run(["--json", "client", "import", "--file", str(src),
+                 "--name", "grp1"], self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(json.loads(r.stdout)["ok"])
+        reg = json.loads((cli / "subscriptions.json").read_text())
+        self.assertIn("subscriptions", reg)
+        self.assertEqual({x["prefix"] for x in reg["subscriptions"]},
+                         {"oldhash", "grp1"})
+        cfg = (cli / "conf" / "config.yaml").read_text()
+        self.assertIn("mixed-port: 17890", cfg)
+        self.assertIn("127.0.0.1:19091", cfg)
+        self.assertIn("secret: keepme", cfg)
+        r = run(["--json", "--yes", "client", "del", "--name", "grp1"],
+                self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        reg = json.loads((cli / "subscriptions.json").read_text())
+        self.assertEqual([x["prefix"] for x in reg["subscriptions"]],
+                         ["oldhash"])
+
 if __name__ == "__main__":
     unittest.main()

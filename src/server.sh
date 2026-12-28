@@ -1609,7 +1609,7 @@ main_menu() {
             1)  add_node ;;
             2)  pull_node ;;
             3)  manage_node ;;
-            4)  core_menu "$SRV_ROOT" "$SRV_SERVICE" ;;
+            4)  core_menu "$SRV_ROOT" "$SRV_SERVICE" server ;;
             5)  svc_menu ;;
             6)  update_config ;;
             7)  fw_menu ;;

@@ -1674,7 +1674,7 @@ client_menu() {
             14) settings_menu ;;
             15) webui_menu ;;
             16) client_dns_menu ;;
-            17) core_menu "$CLI_ROOT" "$CLI_SERVICE" ;;
+            17) core_menu "$CLI_ROOT" "$CLI_SERVICE" client ;;
             18|d|D) cli_uninstall ;;
             19) switch_side "$CLI_ROOT" client ;;
             0|q|Q) exit 0 ;;
