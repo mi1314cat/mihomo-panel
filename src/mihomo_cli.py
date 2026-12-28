@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+"""mihomo_cli.py — mihomo-panel 正式非交互契约（菜单与 CLI 同核心）。
+
+契约（与 SB sbcli 对齐）:
+  全局 --json / --yes 可放在任意位置；--json 时 stdout 只输出一个 JSON 信封
+  {"ok": bool, "code": int, "error": str|null, "data": {...}}
+  退出码: 0 成功 / 1 失败 / 2 用法错误 / 3 冲突(已存在/端口占用) /
+          4 不存在 / 5 部分成功。零假成功: 校验/重载/绑端口任一步失败
+          都回滚新片段与产物并返回非 0。
+  破坏性操作（del/uninstall/batch --all/ech regen --apply）必须 --yes。
+
+环境变量（默认值可改，不写死）:
+  SRV_ROOT=/root/catmi/mihomo  CLI_ROOT=/root/catmi/mihomo-client
+  SRV_BIN=$SRV_ROOT/mihomo     SRV_SERVICE=mihomo
+  MIHOMO_PUBLIC_HOST           客户端产物 server 字段（缺省探测本机地址）
+  MIHOMO_CLI_NO_SERVICE=1      隔离测试: 只合并+校验，不重启服务
+  SHARE_PROVIDER=mihomo        公共 Share-Service provider（管理面回环）
+"""
+from __future__ import annotations
+import argparse, base64, glob, hashlib, json, os, re, secrets, shutil, socket
+import subprocess, sys, time, urllib.request, uuid as uuidlib
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print(json.dumps({"ok": False, "code": 1, "error": "需要 PyYAML", "data": {}}))
+    sys.exit(1)
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_CONFLICT, EXIT_NOT_FOUND, EXIT_PARTIAL = 0, 1, 2, 3, 4, 5
+SRC = Path(__file__).resolve().parent
+LOCKED_KERNEL = os.environ.get("MIHOMO_LOCKED_VERSION", "v1.19.36")
+
+class CliError(Exception):
+    def __init__(self, code, msg, data=None):
+        super().__init__(msg); self.code = code; self.msg = msg; self.data = data or {}
+
+class Env:
+    def __init__(self):
+        self.srv = Path(os.environ.get("SRV_ROOT", "/root/catmi/mihomo"))
+        self.cli = Path(os.environ.get("CLI_ROOT", "/root/catmi/mihomo-client"))
+        self.bin = Path(os.environ.get("SRV_BIN", str(self.srv / "mihomo")))
+        self.service = os.environ.get("SRV_SERVICE", "mihomo")
+        self.no_service = os.environ.get("MIHOMO_CLI_NO_SERVICE") == "1"
+    @property
+    def conf(self): return self.srv / "conf"
+    @property
+    def configd(self): return self.conf / "config.d"
+    @property
+    def out(self): return self.srv / "out"
+    @property
+    def certs(self): return self.conf / "certs"
+
+# ---------------------------------------------------------------- catalog
+# risk: low 推荐 / medium 可选 / high 高风险(特征/明文/兼容) / blocked 已知不通
+CATALOG = {
+ # id: (label, mproto, risk, default, need, min_kernel, note)
+ "reality":        ("VLESS+REALITY", "reality", "low", True, "reality", "", "直连首选"),
+ "reality-grpc":   ("VLESS+gRPC+REALITY", "reality", "low", True, "reality", "", "ALPN h2"),
+ "reality-xhttp":  ("VLESS+XHTTP+REALITY", "reality", "low", True, "reality", "", ""),
+ "trojan":         ("Trojan+REALITY", "trojan", "low", True, "reality", "", ""),
+ "trojan-grpc":    ("Trojan+gRPC+REALITY", "trojan", "medium", True, "reality", "", "ALPN h2"),
+ "trojan-tls":     ("Trojan+TLS", "trojan", "low", True, "cert", "", "无 tls 死字段"),
+ "trojan-grpc-tls":("Trojan+gRPC+TLS", "trojan", "blocked", False, "cert", "", "BLOCKED: 历史直连不通, 默认关"),
+ "vless-ws":       ("VLESS+WS+TLS", "vless", "low", True, "cert", "", "可配 ECH"),
+ "vless-grpc-tls": ("VLESS+gRPC+TLS", "vless", "medium", False, "cert", "", "ALPN 必须 h2"),
+ "xhttp-tls":      ("VLESS+XHTTP+TLS", "vless", "low", True, "cert", "", ""),
+ "xhttp-split":    ("VLESS+XHTTP 分离", "vless", "medium", False, "cert", "", "双端口"),
+ "vless-enc":      ("VLESS Encryption(ML-KEM)", "vless", "low", True, "none", "", "1rtt 默认开, 分享链接长"),
+ "vmess-reality":  ("VMess+REALITY", "vmess", "high", False, "reality", "", "特征明显"),
+ "vmess-grpc":     ("VMess+gRPC+REALITY", "vmess", "high", False, "reality", "", "特征明显"),
+ "vmess-mkcp":     ("VMess+mKCP", "vmess", "high", False, "cert", "", "UDP, 曾卡死客户端"),
+ "vmess-mekya":    ("VMess+Mekya", "vmess", "high", False, "cert", "", "UDP, 曾卡死客户端"),
+ "xhttp-cdn":      ("VLESS+XHTTP+CDN", "vless", "medium", False, "cdn", "", "需真域名+真证书"),
+ "cdn-v-ws":       ("CDN VLESS+WS", "vless", "medium", False, "cdn", "", "ECH 靠 DNS type65"),
+ "cdn-t-ws":       ("CDN Trojan+WS", "trojan", "medium", False, "cdn", "", "ECH 靠 DNS type65"),
+ "cdn-m-ws":       ("CDN VMess+WS", "vmess", "high", False, "cdn", "", ""),
+ "cdn-v-grpc":     ("CDN VLESS+gRPC", "vless", "blocked", False, "cdn", "", "BLOCKED: CDN 不通, 默认关"),
+ "cdn-t-grpc":     ("CDN Trojan+gRPC", "trojan", "blocked", False, "cdn", "", "BLOCKED: 直连亦不通, 默认关"),
+ "cdn-m-grpc":     ("CDN VMess+gRPC", "vmess", "high", False, "cdn", "", ""),
+ "hysteria2":      ("Hysteria2", "hysteria2", "low", True, "cert", "", "up/down 纯数字 Mbps"),
+ "hysteria2-ports":("Hysteria2 端口跳跃", "hysteria2", "medium", False, "cert", "", "原生 ports 替代 DNAT"),
+ "tuicv5":         ("TUIC v5", "tuicv5", "low", True, "cert", "", "禁 disable-sni"),
+ "anytls":         ("AnyTLS", "anytls", "low", True, "cert", "", "alpn 显式 h2,http/1.1"),
+ "ss":             ("Shadowsocks", "ss", "high", False, "none", "", "无伪装"),
+ "ss-2022-multi":  ("SS2022 多用户", "ss", "medium", False, "none", "1.19.34", "users map, 2022-blake3"),
+ "snell":          ("Snell v4", "snell", "medium", True, "none", "", "老客户端兼容"),
+ "snell-v6":       ("Snell v6 default", "snell", "low", True, "none", "1.19.34", "加密+整形, PSK 12-255, 禁 obfs"),
+ "snell-v6-unshaped": ("Snell v6 unshaped", "snell", "medium", False, "none", "1.19.34", "加密不整形"),
+ "mieru":          ("Mieru TCP", "mieru", "low", True, "none", "", "LOW+STANDARD, 两端时钟需同步"),
+ "mieru-udp":      ("Mieru UDP", "mieru", "medium", False, "none", "", "需放行 UDP"),
+ "sudoku":         ("Sudoku v1", "sudoku", "medium", True, "none", "", "httpmask legacy, padding 2/7"),
+ "sudoku-v2":      ("Sudoku v2", "sudoku", "low", True, "none", "1.19.36", "X25519, users 判版, httpmask 写了才启用"),
+ "naive":          ("Naive HTTPS", "naive", "low", True, "cert", "1.19.36", "证书有效期必须 <=365 天"),
+ "naive-quic":     ("Naive QUIC", "naive", "medium", False, "cert", "1.19.36", "h3, bbr"),
+}
+ALIASES = {"tuic": "tuicv5", "hy2": "hysteria2", "snell-v4": "snell"}
+
+def canon(i):
+    i = ALIASES.get(i, i)
+    if i not in CATALOG:
+        raise CliError(EXIT_USAGE, f"未知节点档位: {i}（catalog 查看全部）")
+    return i
+
+# ---------------------------------------------------------------- helpers
+def run(cmd, timeout=60, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+
+def kernel_version(env):
+    if not env.bin.exists(): return ""
+    r = run([str(env.bin), "-v"], timeout=10)
+    m = re.search(r"v(\d+\.\d+\.\d+)", r.stdout + r.stderr)
+    return m.group(1) if m else ""
+
+def ver_ge(a, b):
+    if not b: return True
+    if not a: return False
+    pa = [int(x) for x in a.split(".")]; pb = [int(x) for x in b.split(".")]
+    return pa >= pb
+
+def public_host(env, explicit=""):
+    h = explicit or os.environ.get("MIHOMO_PUBLIC_HOST", "")
+    if h: return h
+    envf = env.srv / "install_info.env"
+    if envf.exists():
+        for line in envf.read_text(errors="ignore").splitlines():
+            m = re.match(r'PUBLIC_IP="?([^"\n]+)"?', line)
+            if m: return m.group(1)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]; s.close(); return ip
+    except OSError:
+        return "127.0.0.1"
+
+def ensure_dirs(env):
+    for d in (env.configd, env.out, env.certs, env.conf):
+        d.mkdir(parents=True, exist_ok=True)
+    cfg = env.conf / "config.yaml"
+    if not cfg.exists():
+        cfg.write_text(yaml.safe_dump({
+            "mode": "rule", "log-level": "info", "ipv6": True,
+            "dns": {"enable": True, "ipv6": True,
+                    "default-nameserver": ["223.5.5.5", "1.1.1.1"],
+                    "nameserver": ["https://dns.alidns.com/dns-query",
+                                   "https://cloudflare-dns.com/dns-query"]},
+            "listeners": [], "rules": ["MATCH,DIRECT"]}, sort_keys=False))
+
+def used_ports(env):
+    ports = set()
+    for f in glob.glob(str(env.configd / "*.yaml")):
+        try: d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(Path(f).read_text()))
+        except Exception: continue
+        for l in d.get("listeners") or []:
+            p = str(l.get("port", ""))
+            for part in p.split(","):
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    if a.isdigit() and b.isdigit(): ports.update(range(int(a), int(b) + 1))
+                elif part.isdigit(): ports.add(int(part))
+    r = run(["ss", "-tuln"], timeout=10)
+    for m in re.finditer(r"[:.](\d{2,5})\s", r.stdout):
+        ports.add(int(m.group(1)))
+    return ports
+
+def alloc_port(env, base, explicit=0):
+    used = used_ports(env)
+    if explicit:
+        if explicit in used:
+            raise CliError(EXIT_CONFLICT, f"端口已被占用: {explicit}")
+        return explicit
+    p = base
+    while p in used: p += 1
+    if p > 65535: raise CliError(EXIT_FAIL, "无可用端口")
+    return p
+
+def next_index(env, mproto):
+    used = set()
+    for f in glob.glob(str(env.configd / f"{mproto}-[0-9][0-9].yaml")):
+        m = re.search(r"-(\d\d)\.yaml$", f)
+        if m: used.add(int(m.group(1)))
+    for i in range(1, 100):
+        if i not in used: return f"{i:02d}"
+    raise CliError(EXIT_CONFLICT, f"{mproto} 编号已满(99)")
+
+def gen(env, *args):
+    r = run([str(env.bin), "generate", *args], timeout=15)
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"mihomo generate {args[0]} 失败: {(r.stderr or r.stdout)[-300:]}")
+    return r.stdout
+
+def kv(out, key):
+    m = re.search(rf"^{re.escape(key)}:\s*\"?([^\"\n]+)\"?\s*$", out, re.M)
+    return m.group(1).strip() if m else ""
+
+def ensure_cert(env, domain, host, cert="", key=""):
+    """返回 (cert_path, key_path, sni, trusted)。自签固定 365 天（Naive 硬限）。"""
+    if cert and key:
+        if not Path(cert).exists() or not Path(key).exists():
+            raise CliError(EXIT_NOT_FOUND, "证书/私钥文件不存在")
+        return cert, key, domain or host, True
+    if bool(cert) != bool(key):
+        raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
+    sni = domain or "self-signed.invalid"
+    crt = env.certs / "cli-self.crt"; k = env.certs / "cli-self.key"
+    if crt.exists() and k.exists():
+        # 有效期 >365 天的旧自签会让 Naive 被 Chromium 拒绝，强制重签
+        r = run(["openssl", "x509", "-in", str(crt), "-noout", "-enddate", "-startdate"])
+        days = None
+        try:
+            from datetime import datetime
+            ds = dict(re.findall(r"(notBefore|notAfter)=(.*)", r.stdout))
+            fmt = "%b %d %H:%M:%S %Y %Z"
+            days = (datetime.strptime(ds["notAfter"].strip(), fmt)
+                    - datetime.strptime(ds["notBefore"].strip(), fmt)).days
+        except Exception: pass
+        san = run(["openssl", "x509", "-in", str(crt), "-noout", "-ext", "subjectAltName"]).stdout
+        if days is not None and days <= 365 and sni in san:
+            return str(crt), str(k), sni, False
+    san = f"DNS:{sni}"
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host or ""):
+        san += f",IP:{host}"
+    r = run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(k), "-out", str(crt), "-days", "365",
+             "-subj", f"/CN={sni}", "-addext", f"subjectAltName={san}"], timeout=30)
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"自签证书生成失败: {r.stderr[-300:]}")
+    os.chmod(k, 0o600)
+    return str(crt), str(k), sni, False
+
+def cert_days(cert):
+    r = run(["openssl", "x509", "-in", cert, "-noout", "-enddate", "-startdate"])
+    try:
+        from datetime import datetime
+        ds = dict(re.findall(r"(notBefore|notAfter)=(.*)", r.stdout))
+        fmt = "%b %d %H:%M:%S %Y %Z"
+        return (datetime.strptime(ds["notAfter"].strip(), fmt)
+                - datetime.strptime(ds["notBefore"].strip(), fmt)).days
+    except Exception:
+        return None
+
+# ---------------------------------------------------------------- generators
+def build(env, nid, port, opts):
+    """返回 (listener, proxy, extra_ports)。每节点独立凭据。"""
+    label, mproto, risk, _d, need, mink, _n = CATALOG[nid]
+    kv_ = kernel_version(env)
+    if mink and not ver_ge(kv_, mink):
+        raise CliError(EXIT_FAIL, f"{nid} 需要内核 >= {mink}，当前 {kv_ or '未知'}")
+    host = opts["host"]; name = f"m-{nid}-{port}"
+    uid = str(uuidlib.uuid4()); pw = secrets.token_urlsafe(18)
+    L = {"name": name, "listen": "0.0.0.0", "port": port}
+    P = {"name": name, "server": host, "port": port, "udp": True}
+    extra = []
+    dest = opts["dest"]
+    def reality(proto):
+        out = gen(env, "reality-keypair")
+        priv, pub = kv(out, "PrivateKey"), kv(out, "PublicKey")
+        sid = secrets.token_hex(4)
+        L.update(type=proto, **{"reality-config": {
+            "dest": f"{dest}:443", "private-key": priv,
+            "short-id": [sid], "server-names": [dest]}})
+        P.update(type=proto, tls=True, **{"reality-opts": {"public-key": pub, "short-id": sid},
+                 "client-fingerprint": opts["fp"]})
+        if proto in ("vless", "vmess"): P["servername"] = dest
+        else: P["sni"] = dest
+    def tls(proto):
+        crt, key, sni, trusted = ensure_cert(env, opts["domain"], host, opts["cert"], opts["key"])
+        L.update(type=proto, certificate=crt, **{"private-key": key})
+        P.update(type=proto, **{"skip-cert-verify": not trusted, "client-fingerprint": opts["fp"]})
+        if proto in ("vless", "vmess"): P["servername"] = sni
+        else: P["sni"] = sni
+        return crt, key, sni, trusted
+    def ech_apply(crt=None):
+        mode = opts["ech"]
+        if mode == "off": return
+        if mode == "cdn":
+            # CDN: 服务端不配 ech-key，客户端靠 DNS HTTPS(type65) 取 ECHConfig
+            P["ech-opts"] = {"enable": True,
+                             "query-server-name": opts["ech_query"] or "cloudflare-ech.com"}
+        elif mode == "self":
+            plain = opts["domain"] or "self-signed.invalid"
+            out = gen(env, "ech-keypair", plain)
+            cfg = kv(out, "Config")
+            m = re.search(r"(-----BEGIN ECH KEYS-----.*?-----END ECH KEYS-----)", out, re.S)
+            if not cfg or not m:
+                raise CliError(EXIT_FAIL, "ECH 密钥生成解析失败")
+            # ech-key 必须与 certificate+private-key 同时存在才加载
+            L["ech-key"] = m.group(1)
+            P["ech-opts"] = {"enable": True, "config": cfg}
+        else:
+            raise CliError(EXIT_USAGE, f"--ech 只能 off/cdn/self: {mode}")
+    svc = "gs" + secrets.token_hex(3); path = "/" + secrets.token_hex(4)
+
+    if nid in ("reality", "reality-grpc", "reality-xhttp", "trojan", "trojan-grpc",
+               "vmess-reality", "vmess-grpc"):
+        proto = {"reality": "vless", "reality-grpc": "vless", "reality-xhttp": "vless",
+                 "trojan": "trojan", "trojan-grpc": "trojan",
+                 "vmess-reality": "vmess", "vmess-grpc": "vmess"}[nid]
+        reality(proto)
+        if proto == "trojan":
+            L["users"] = [{"username": name, "password": pw}]; P["password"] = pw
+        elif proto == "vmess":
+            L["users"] = [{"uuid": uid, "alterId": 0}]
+            P.update(uuid=uid, alterId=0, cipher="auto", **{"global-padding": True,
+                     "authenticated-length": True})
+        else:
+            L["users"] = [{"uuid": uid}]; P["uuid"] = uid
+            if nid == "reality": P["flow"] = "xtls-rprx-vision"; L["users"][0]["flow"] = "xtls-rprx-vision"
+        if "grpc" in nid:
+            L["grpc-service-name"] = svc
+            P.update(network="grpc", alpn=["h2"], **{"grpc-opts": {"grpc-service-name": svc}})
+        elif "xhttp" in nid:
+            L["xhttp-config"] = {"path": path, "mode": "auto", "x-padding-bytes": "100-1000"}
+            P.update(network="xhttp", **{"xhttp-opts": {"path": path, "mode": "auto",
+                     "x-padding-bytes": "100-1000"}})
+        elif proto == "vmess":
+            P["network"] = "tcp"
+    elif nid == "vless-enc":
+        out = gen(env, "vless-x25519")
+        dec = re.search(r'\[Server\] decryption:\s*"([^"]+)"', out)
+        enc = re.search(r'\[Client\] encryption:\s*"([^"]+)"', out)
+        if not dec or not enc: raise CliError(EXIT_FAIL, "VLESS ENC 密钥解析失败")
+        # 官方 generate 默认 0rtt 有重放面，改 1rtt
+        enc_s = enc.group(1).replace(".native.0rtt.", ".native.1rtt.")
+        L.update(type="vless", decryption=dec.group(1), users=[{"uuid": uid}])
+        P.update(type="vless", uuid=uid, encryption=enc_s, **{"client-fingerprint": opts["fp"]})
+    elif nid in ("trojan-tls", "trojan-grpc-tls", "vless-ws", "vless-grpc-tls",
+                 "xhttp-tls", "xhttp-split", "vmess-mkcp", "vmess-mekya"):
+        proto = "trojan" if nid.startswith("trojan") else ("vmess" if nid.startswith("vmess") else "vless")
+        tls(proto); P["tls"] = True
+        if proto == "trojan":
+            L["users"] = [{"username": name, "password": pw}]; P["password"] = pw
+            # trojan 无 tls 字段，写了静默忽略 —— 删掉
+            P.pop("tls", None)
+        elif proto == "vmess":
+            L["users"] = [{"uuid": uid, "alterId": 0}]
+            P.update(uuid=uid, alterId=0, cipher="auto")
+        else:
+            L["users"] = [{"uuid": uid}]; P["uuid"] = uid
+        if "grpc" in nid:
+            L["grpc-service-name"] = svc
+            P.update(network="grpc", alpn=["h2"], **{"grpc-opts": {"grpc-service-name": svc}})
+        elif nid == "vless-ws":
+            L["ws-path"] = path
+            P.update(network="ws", alpn=["http/1.1"],
+                     **{"ws-opts": {"path": path, "headers": {"Host": P["servername"]}}})
+        elif nid in ("xhttp-tls", "xhttp-split"):
+            L["xhttp-config"] = {"path": path, "mode": "auto", "x-padding-bytes": "100-1000"}
+            P.update(network="xhttp", **{"xhttp-opts": {"path": path, "mode": "auto",
+                     "x-padding-bytes": "100-1000"}})
+            if nid == "xhttp-split":
+                # 必须单 listener 双端口 "p1,p2" 共用 sessions 表; 两个
+                # listener 条目下行落另一张表, 永远 0 字节 (all.sh 实测 B/C)。
+                # download-settings 扁平字段 server/port/tls/servername/path,
+                # 没有 network/xhttp-opts 嵌套。
+                p2 = alloc_port(env, port + 1)
+                extra.append(p2)
+                L["port"] = f"{port},{p2}"
+                P["xhttp-opts"]["download-settings"] = {
+                    "server": host, "port": p2, "tls": True,
+                    "servername": P["servername"],
+                    "skip-cert-verify": P["skip-cert-verify"], "path": path}
+        elif nid == "vmess-mkcp":
+            L["mkcp-config"] = {"enable": True, "mtu": 1350, "tti": 50,
+                                "uplink-capacity": 50, "downlink-capacity": 200,
+                                "congestion": False, "read-buffer": 2097152,
+                                "write-buffer": 2097152}
+            P.update(network="mkcp", **{"mkcp-opts": {"mtu": 1350, "tti": 50,
+                     "uplink-capacity": 50, "downlink-capacity": 200, "congestion": False}})
+        elif nid == "vmess-mekya":
+            # 实测(v1.19.36 双机): 必须 mekya-opts.url 指向本 listener,
+            # 两端 kcp 参数齐全; 且绝不能带 smux/mux brutal —— 内核报
+            # "nested multiplexing is not supported ... *mkcp.Conn"。
+            kcp = {"mtu": 1350, "tti": 15, "uplink-capacity": 40,
+                   "downlink-capacity": 2000, "congestion": False,
+                   "write-buffer": 67108864, "read-buffer": 67108864}
+            L["mekya-config"] = {"enable": True, "max-write-size": 10485760,
+                "max-write-duration-ms": 500,
+                "max-simultaneous-write-connection": 128,
+                "packet-writing-buffer": 65536,
+                "kcp": dict(kcp, enable=True)}
+            url_host = opts["domain"] or host
+            P.update(network="mekya", **{"mekya-opts": {
+                "url": f"https://{url_host}:{port}/mekya",
+                "max-write-delay": 80, "max-request-size": 96000,
+                "polling-interval-initial": 200, "h2-pool-size": 8,
+                "kcp": kcp}})
+        ech_apply()
+    elif nid.startswith("cdn-") or nid == "xhttp-cdn":
+        if not opts["cdn_domain"]:
+            raise CliError(EXIT_USAGE, f"{nid} 需要 --cdn-domain（真域名）；无域名不生成假节点")
+        proto = {"cdn-v-ws": "vless", "cdn-t-ws": "trojan", "cdn-m-ws": "vmess",
+                 "cdn-v-grpc": "vless", "cdn-t-grpc": "trojan", "cdn-m-grpc": "vmess",
+                 "xhttp-cdn": "vless"}[nid]
+        # 源站 listener 用证书；客户端连 CDN 域名:443
+        tls(proto); P["tls"] = True
+        if proto == "trojan":
+            L["users"] = [{"username": name, "password": pw}]; P["password"] = pw; P.pop("tls", None)
+        elif proto == "vmess":
+            L["users"] = [{"uuid": uid, "alterId": 0}]; P.update(uuid=uid, alterId=0, cipher="auto")
+        else:
+            L["users"] = [{"uuid": uid}]; P["uuid"] = uid
+        P["server"] = opts["cdn_domain"]; P["port"] = opts["cdn_port"]
+        if proto in ("vless", "vmess"): P["servername"] = opts["cdn_domain"]
+        else: P["sni"] = opts["cdn_domain"]
+        if "grpc" in nid:
+            L["grpc-service-name"] = svc
+            P.update(network="grpc", alpn=["h2"], **{"grpc-opts": {"grpc-service-name": svc}})
+        elif nid == "xhttp-cdn":
+            L["xhttp-config"] = {"path": path, "mode": "auto"}
+            P.update(network="xhttp", **{"xhttp-opts": {"path": path, "mode": "auto",
+                     "host": opts["cdn_domain"]}})
+        else:
+            L["ws-path"] = path
+            P.update(network="ws", alpn=["http/1.1"],
+                     **{"ws-opts": {"path": path, "headers": {"Host": opts["cdn_domain"]}}})
+        if opts["ech"] == "off":
+            opts = dict(opts, ech="cdn")  # CDN 默认 ECH（靠 type65）
+        ech_apply()
+    elif nid in ("hysteria2", "hysteria2-ports"):
+        crt, key, sni, trusted = tls("hysteria2"); P.pop("tls", None)
+        L["users"] = {"user1": pw}; L["masquerade"] = "https://www.bing.com"
+        P.update(password=pw, up="50 Mbps", down="200 Mbps")
+        if nid == "hysteria2-ports":
+            p2 = alloc_port(env, port + 1); extra.append(p2)
+            L["port"] = f"{port},{p2}"
+            P["ports"] = f"{port},{p2}"; P["hop-interval"] = 30
+    elif nid == "tuicv5":
+        tls("tuic"); P.pop("tls", None)
+        L.update(users={uid: pw}, **{"congestion-controller": "bbr",
+                 "max-idle-time": 15000, "alpn": ["h3"]})
+        P.update(uuid=uid, password=pw, alpn=["h3"], **{"congestion-controller": "bbr",
+                 "udp-relay-mode": "native"})
+        # 绝不写 disable-sni（会强制关证书校验）
+    elif nid == "anytls":
+        tls("anytls"); P.pop("tls", None)
+        L["users"] = {name: pw}
+        P.update(password=pw, alpn=["h2", "http/1.1"])
+    elif nid == "ss":
+        L.update(type="shadowsocks", cipher="aes-128-gcm", password=pw, udp=True)
+        P.update(type="ss", cipher="aes-128-gcm", password=pw)
+    elif nid == "ss-2022-multi":
+        # 2022-blake3-aes-128-gcm: server key 16B b64, user key 16B b64
+        sk = base64.b64encode(secrets.token_bytes(16)).decode()
+        uk = base64.b64encode(secrets.token_bytes(16)).decode()
+        L.update(type="shadowsocks", cipher="2022-blake3-aes-128-gcm",
+                 password=sk, users={"user1": uk}, udp=True)
+        P.update(type="ss", cipher="2022-blake3-aes-128-gcm", password=f"{sk}:{uk}")
+    elif nid in ("snell", "snell-v6", "snell-v6-unshaped"):
+        ver = 4 if nid == "snell" else 6
+        psk = secrets.token_hex(16)  # 32 字节，满足 v6 12-255
+        L.update(type="snell", listen="::", psk=psk, version=ver, udp=True)
+        P.update(type="snell", psk=psk, version=ver, reuse=True)  # 客户端显式 version
+        if ver == 6:
+            mode = "unshaped" if nid.endswith("unshaped") else "default"
+            L["mode"] = mode; P["mode"] = mode  # 两侧一致；v6 禁 obfs http/tls
+    elif nid in ("mieru", "mieru-udp"):
+        tr = "UDP" if nid == "mieru-udp" else "TCP"
+        user = "mieru_" + secrets.token_hex(3)
+        L.update(type="mieru", listen="::", transport=tr, users={user: pw})
+        P.update(type="mieru", transport=tr, username=user, password=pw,
+                 multiplexing="MULTIPLEXING_LOW", **{"handshake-mode": "HANDSHAKE_STANDARD"})
+        # 不写 traffic-pattern / user-hint-is-mandatory(deprecated)
+    elif nid == "sudoku":
+        key = str(uuidlib.uuid4())
+        hm = {"disable": False, "mode": "legacy"}
+        L.update(type="sudoku", listen="::", key=key, **{"aead-method": "chacha20-poly1305",
+                 "padding-min": 2, "padding-max": 7, "table-type": "prefer_ascii",
+                 "handshake-timeout": 5, "enable-pure-downlink": False, "httpmask": hm})
+        P.update(type="sudoku", key=key, **{"aead-method": "chacha20-poly1305",
+                 "padding-min": 2, "padding-max": 7, "table-type": "prefer_ascii",
+                 "enable-pure-downlink": False, "httpmask": dict(hm)})
+    elif nid == "sudoku-v2":
+        kp = gen(env, "sudoku-v2-keypair"); usr = gen(env, "sudoku-v2-user")
+        spriv, spub = kv(kp, "PrivateKey"), kv(kp, "PublicKey")
+        upriv, cred = kv(usr, "PrivateKey"), kv(usr, "Credential")
+        if not all([spriv, spub, upriv, cred]):
+            raise CliError(EXIT_FAIL, "Sudoku v2 密钥解析失败")
+        # v2: listener 有 users 判版；httpmask 写了对象才启用，只认 disable/tls/host
+        L.update(type="sudoku", listen="::", key=spriv,
+                 users=[{"key": cred, "alias": "user1"}],
+                 **{"padding-rate": 0.1, "udp-mode": "on",
+                    "httpmask": {"disable": False}})
+        P.update(type="sudoku", key=upriv, **{"server-key": spub, "padding-rate": 0.1,
+                 "udp-mode": "on", "conns": 2, "table-type": "prefer_ascii",
+                 "httpmask": {"disable": False}})
+    elif nid in ("naive", "naive-quic"):
+        crt, key, sni, trusted = ensure_cert(env, opts["domain"], host, opts["cert"], opts["key"])
+        days = cert_days(crt)
+        if days is not None and days > 365:
+            raise CliError(EXIT_FAIL, f"Naive 证书有效期 {days} 天 >365，Chromium 客户端会拒绝；请换短有效期证书")
+        user = "naive_" + secrets.token_hex(3)
+        L.update(type="naive", users=[{"username": user, "password": pw}],
+                 network=["tcp", "udp"], certificate=crt, **{"private-key": key,
+                 "congestion-controller": "bbr"})
+        P.update(type="naive", username=user, password=pw,
+                 protocol="quic" if nid == "naive-quic" else "https",
+                 sni=sni, **{"udp-over-tcp": True, "udp-over-tcp-version": 2})
+        if not trusted:
+            P["ca"] = Path(crt).read_text()  # 自签靠 ca PEM 钉扎，不跳校验
+        if opts["ech"] == "self":
+            ech_apply()
+    else:
+        raise CliError(EXIT_USAGE, f"未实现档位 {nid}")
+    return L, P, extra
+
+# ---------------------------------------------------------------- transaction
+def sync(env, require_bound_ports=()):
+    """merge -> validate -> mihomo -t -> (重启+绑端口核对)。失败抛 CliError。"""
+    ensure_dirs(env)
+    if not env.bin.exists():
+        raise CliError(EXIT_FAIL, f"内核不存在: {env.bin}")
+    r = run(["python3", str(SRC / "lib" / "merge.py"), "--conf", str(env.conf)])
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"合并失败: {(r.stdout + r.stderr)[-500:]}")
+    r = run(["python3", str(SRC / "lib" / "validate.py"), "--conf", str(env.conf),
+             "--bin", str(env.bin)])
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"严格校验失败: {(r.stdout + r.stderr)[-800:]}")
+    r = run([str(env.bin), "-t", "-d", str(env.conf)], timeout=30)
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"mihomo -t 失败: {(r.stdout + r.stderr)[-500:]}")
+    restarted = False
+    if not env.no_service:
+        # 服务不在 active 也必须拉起并核对, 绝不静默跳过(假成功)。
+        # 批量逐节点重启会撞 systemd StartLimit(默认 5/10s), 失败先
+        # reset-failed 再重试一次。
+        r = run(["systemctl", "restart", env.service], timeout=30)
+        if r.returncode != 0:
+            run(["systemctl", "reset-failed", env.service], timeout=15)
+            time.sleep(1)
+            r = run(["systemctl", "restart", env.service], timeout=30)
+        if r.returncode != 0:
+            raise CliError(EXIT_FAIL, f"服务重启失败: {(r.stderr or r.stdout)[-300:]}")
+        restarted = True
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if run(["systemctl", "is-active", "--quiet", env.service]).returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            raise CliError(EXIT_FAIL, f"服务重启后未 active: {env.service}")
+        if require_bound_ports:
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                dump = run(["ss", "-tuln"]).stdout
+                if all(re.search(rf"[:.]{p}\s", dump) for p in require_bound_ports):
+                    break
+                time.sleep(0.5)
+            else:
+                raise CliError(EXIT_FAIL, f"端口未绑上: {list(require_bound_ports)}")
+    return {"restarted": restarted, "no_service": env.no_service}
+
+def add_node(env, nid, opts):
+    nid = canon(nid)
+    ensure_dirs(env)
+    label, mproto, risk, _d, need, _m, note = CATALOG[nid]
+    if risk == "blocked" and not opts.get("allow_blocked"):
+        raise CliError(EXIT_USAGE, f"{nid} 为 BLOCKED 档（{note}），默认关；确认要生成加 --allow-blocked")
+    port = alloc_port(env, opts["port_base"], opts["port"])
+    L, P, extra = build(env, nid, port, opts)
+    listeners = [L]
+    idx = next_index(env, mproto)
+    frag = env.configd / f"{mproto}-{idx}.yaml"
+    outf = env.out / f"{mproto}_{nid}_client-{idx}.yaml"
+    if frag.exists() or outf.exists():
+        raise CliError(EXIT_CONFLICT, f"目标已存在: {frag.name}")
+    header = f"# mhcli-id: {nid}\n# mhcli-risk: {risk}\n"
+    frag.write_text(header + yaml.safe_dump({"listeners": listeners}, sort_keys=False, allow_unicode=True))
+    outf.write_text(header + yaml.safe_dump({"proxies": [P]}, sort_keys=False, allow_unicode=True))
+    try:
+        s = sync(env, require_bound_ports=[port] + extra)
+    except CliError:
+        frag.unlink(missing_ok=True); outf.unlink(missing_ok=True)
+        try: sync(env)
+        except CliError: pass
+        raise
+    return {"id": nid, "label": label, "risk": risk, "port": port,
+            "extra_ports": extra, "fragment": str(frag), "product": str(outf),
+            "name": P["name"], **s}
+
+def list_nodes(env):
+    ensure_dirs(env); rows = []
+    for f in sorted(glob.glob(str(env.configd / "*.yaml"))):
+        text = Path(f).read_text(errors="ignore")
+        m = re.search(r"# mhcli-id: (\S+)", text)
+        try: d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(text))
+        except Exception: d = {}
+        for l in d.get("listeners") or []:
+            rows.append({"fragment": Path(f).name, "id": m.group(1) if m else "",
+                         "name": l.get("name"), "type": l.get("type"),
+                         "port": l.get("port")})
+    return rows
+
+def del_node(env, frag_name):
+    ensure_dirs(env)
+    frag = env.configd / frag_name
+    if not frag.exists():
+        # 允许按节点名删
+        for row in list_nodes(env):
+            if row["name"] == frag_name:
+                frag = env.configd / row["fragment"]; break
+    if not frag.exists():
+        raise CliError(EXIT_NOT_FOUND, f"节点不存在: {frag_name}")
+    bak = frag.read_bytes(); frag.unlink()
+    removed = []
+    stem = frag.stem  # e.g. vless-03
+    mproto, _, idx = stem.rpartition("-")
+    for f in glob.glob(str(env.out / f"{mproto}_*_client-{idx}.yaml")):
+        removed.append((f, Path(f).read_bytes())); Path(f).unlink()
+    try:
+        s = sync(env)
+    except CliError:
+        frag.write_bytes(bak)
+        for f, b in removed: Path(f).write_bytes(b)
+        try: sync(env)
+        except CliError: pass
+        raise
+    return {"deleted": frag.name, "products_removed": [Path(f).name for f, _ in removed], **s}
+
+# ---------------------------------------------------------------- share
+def share_client(env, *args):
+    r = run(["python3", str(SRC / "share" / "share_client.py"), *args], timeout=30)
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"分享服务调用失败: {(r.stderr or r.stdout)[-400:]}")
+    try: return json.loads(r.stdout) if r.stdout.strip() else {}
+    except ValueError: return {"raw": r.stdout.strip()}
+
+def share_content(env, tag="all"):
+    r = run(["python3", str(SRC / "share" / "build_sub.py"), "--out-dir", str(env.out),
+             "--conf-dir", str(env.configd), "--tag", tag], timeout=30)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise CliError(EXIT_FAIL, f"分享内容生成失败: {(r.stderr or r.stdout)[-400:]}")
+    return r.stdout
+
+# ---------------------------------------------------------------- commands
+def opts_from(a, env):
+    return {"host": public_host(env, getattr(a, "host", "") or ""),
+            "dest": getattr(a, "dest", "") or "www.microsoft.com",
+            "domain": getattr(a, "domain", "") or "",
+            "cert": getattr(a, "cert", "") or "", "key": getattr(a, "key", "") or "",
+            "fp": getattr(a, "fp", "") or "chrome",
+            "ech": getattr(a, "ech", "") or "off",
+            "ech_query": getattr(a, "ech_query", "") or "",
+            "cdn_domain": getattr(a, "cdn_domain", "") or "",
+            "cdn_port": getattr(a, "cdn_port", 443) or 443,
+            "port": getattr(a, "port", 0) or 0,
+            "port_base": getattr(a, "port_base", 20000) or 20000,
+            "allow_blocked": getattr(a, "allow_blocked", False)}
+
+def cmd_catalog(env, a):
+    rows = [{"id": k, "label": v[0], "risk": v[2], "default": v[3], "need": v[4],
+             "min_kernel": v[5], "note": v[6]} for k, v in CATALOG.items()]
+    return EXIT_OK, {"catalog": rows}, "\n".join(
+        f"{'[x]' if r['default'] else '[ ]'} {r['id']:<18} {r['risk']:<8} {r['label']} {r['note']}" for r in rows)
+
+def cmd_status(env, a):
+    nodes = list_nodes(env)
+    share = {}
+    try: share = share_client(env, "health")
+    except CliError as e: share = {"error": e.msg}
+    data = {"kernel": kernel_version(env), "locked_kernel": LOCKED_KERNEL,
+            "bin": str(env.bin), "srv_root": str(env.srv), "nodes": len(nodes),
+            "service": env.service,
+            "service_active": run(["systemctl", "is-active", "--quiet", env.service]).returncode == 0,
+            "share": share, "provider": os.environ.get("SHARE_PROVIDER", "mihomo")}
+    return EXIT_OK, data, json.dumps(data, ensure_ascii=False, indent=2)
+
+def cmd_node_add(env, a):
+    d = add_node(env, a.id, opts_from(a, env))
+    return EXIT_OK, d, f"已生成 {d['id']} 端口 {d['port']} -> {d['product']}"
+
+def cmd_node_list(env, a):
+    rows = list_nodes(env)
+    return EXIT_OK, {"nodes": rows}, "\n".join(
+        f"{r['fragment']} {r['id'] or r['type']} {r['name']} :{r['port']}" for r in rows) or "(无节点)"
+
+def cmd_node_del(env, a, yes):
+    if not yes: raise CliError(EXIT_USAGE, "node del 是破坏性操作，必须 --yes")
+    d = del_node(env, a.target)
+    return EXIT_OK, d, f"已删除 {d['deleted']}"
+
+def cmd_batch(env, a, yes):
+    if sum(bool(x) for x in (a.select, a.recommended, a.all)) != 1:
+        raise CliError(EXIT_USAGE, "--select / --recommended / --all 只能选一个")
+    if a.all and not yes and not a.dry_run:
+        raise CliError(EXIT_USAGE, "batch --all 必须 --yes（或先 --dry-run）")
+    if a.recommended:
+        ids = [k for k, v in CATALOG.items() if v[3]]
+    elif a.all:
+        ids = list(CATALOG)
+    else:
+        ids = [canon(x) for x in re.split(r"[,\s]+", a.select.strip()) if x]
+    opts = opts_from(a, env)
+    if a.dry_run:
+        rows = [{"id": i, "risk": CATALOG[i][2], "label": CATALOG[i][0],
+                 "note": CATALOG[i][6]} for i in ids]
+        return EXIT_OK, {"dry_run": True, "plan": rows}, "\n".join(
+            f"[{'x' if CATALOG[i][3] else ' '}] {i} ({CATALOG[i][2]}) {CATALOG[i][6]}" for i in ids)
+    results = []
+    for i in ids:
+        o = dict(opts); o["port"] = 0
+        try:
+            d = add_node(env, i, o); results.append({"id": i, "ok": True, **d})
+        except CliError as e:
+            results.append({"id": i, "ok": False, "code": e.code, "error": e.msg})
+    ok = sum(1 for r in results if r["ok"])
+    data = {"results": results, "ok": ok, "total": len(results)}
+    text = "\n".join(f"{'OK ' if r['ok'] else 'FAIL'} {r['id']}" +
+                     (f" :{r['port']}" if r["ok"] else f" {r['error']}") for r in results)
+    if ok == len(results): return EXIT_OK, data, text
+    if ok: raise CliError(EXIT_PARTIAL, f"批量部分成功 {ok}/{len(results)}", data)
+    raise CliError(EXIT_FAIL, f"批量全部失败 0/{len(results)}", data)
+
+def cmd_validate(env, a):
+    s = sync(env)
+    return EXIT_OK, {"valid": True, **s}, "配置校验通过"
+
+def cmd_share(env, a, yes):
+    if a.action == "status":
+        d = share_client(env, "health"); return EXIT_OK, d, json.dumps(d, ensure_ascii=False)
+    if a.action == "list":
+        d = share_client(env, "list"); return EXIT_OK, {"shares": d}, json.dumps(d, ensure_ascii=False)
+    if a.action == "create":
+        ensure_dirs(env)
+        content = share_content(env, a.tag)
+        tmp = env.srv / ".share-content.tmp"; tmp.write_text(content)
+        try:
+            d = share_client(env, "create", "--type", "config", "--content-file", str(tmp),
+                             "--ttl", str(a.ttl), "--max-uses", str(a.max_uses),
+                             "--meta", json.dumps({"tag": a.tag, "source": "mihomo_cli"}))
+        finally: tmp.unlink(missing_ok=True)
+        host = public_host(env, a.host or "")
+        _p = share_client(env, "port")
+        port = _p.get("raw", "9443") if isinstance(_p, dict) else _p
+        token = d.get("token", "")
+        url = d.get("url") or f"http://{host}:{port}/share/{token}"
+        return EXIT_OK, {**d, "url": url}, url
+    if a.action == "revoke":
+        if not yes: raise CliError(EXIT_USAGE, "share revoke 必须 --yes")
+        if a.all:
+            rows = share_client(env, "list"); n = 0
+            for r in rows if isinstance(rows, list) else []:
+                share_client(env, "delete", "--token", r["token"]); n += 1
+            return EXIT_OK, {"revoked": n}, f"已吊销 {n} 条"
+        if not a.token: raise CliError(EXIT_USAGE, "需要 --token 或 --all")
+        d = share_client(env, "delete", "--token", a.token)
+        return EXIT_OK, d, "已吊销"
+    if a.action == "refresh":
+        rows = share_client(env, "list"); n = 0
+        for r in rows if isinstance(rows, list) else []:
+            tag = (r.get("meta") or {}).get("tag", "all")
+            tmp = env.srv / ".share-content.tmp"; tmp.write_text(share_content(env, tag))
+            try: share_client(env, "update", "--token", r["token"], "--content-file", str(tmp))
+            finally: tmp.unlink(missing_ok=True)
+            n += 1
+        return EXIT_OK, {"refreshed": n}, f"已刷新 {n} 条"
+    raise CliError(EXIT_USAGE, f"未知 share 动作 {a.action}")
+
+def cmd_ech_regen(env, a, yes):
+    """给已有 TLS 产物补/刷 ECH（生产产物重生成入口）。"""
+    if not yes and not a.dry_run:
+        raise CliError(EXIT_USAGE, "ech regen 会改写节点，必须 --yes（或 --dry-run）")
+    ensure_dirs(env); changed = []
+    for f in sorted(glob.glob(str(env.out / "*_client-*.yaml"))):
+        d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(Path(f).read_text()))
+        for p in d.get("proxies") or []:
+            if p.get("type") not in ("vless", "vmess", "trojan", "hysteria2", "tuic", "anytls"):
+                continue
+            if p.get("reality-opts"): continue  # ECH 与 REALITY 互斥
+            old = p.get("ech-opts")
+            if a.mode == "off": p.pop("ech-opts", None)
+            elif a.mode == "cdn":
+                p["ech-opts"] = {"enable": True, "query-server-name": a.query or "cloudflare-ech.com"}
+            elif a.mode == "self":
+                plain = a.domain or p.get("servername") or p.get("sni") or "self-signed.invalid"
+                out = gen(env, "ech-keypair", plain)
+                p["ech-opts"] = {"enable": True, "config": kv(out, "Config")}
+                # 同步 listener ech-key（按端口匹配片段）
+                m = re.search(r"(-----BEGIN ECH KEYS-----.*?-----END ECH KEYS-----)", out, re.S)
+                for frag in glob.glob(str(env.configd / "*.yaml")):
+                    fd = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(Path(frag).read_text()))
+                    hit = False
+                    for l in fd.get("listeners") or []:
+                        if str(l.get("port")) == str(p.get("port")) and l.get("certificate"):
+                            l["ech-key"] = m.group(1); hit = True
+                    if hit and not a.dry_run:
+                        Path(frag).write_text(yaml.safe_dump(fd, sort_keys=False))
+            if p.get("ech-opts") != old:
+                changed.append(Path(f).name)
+        if not a.dry_run:
+            Path(f).write_text(yaml.safe_dump(d, sort_keys=False, allow_unicode=True))
+    if not a.dry_run and changed:
+        sync(env)
+    return EXIT_OK, {"mode": a.mode, "changed": changed, "dry_run": a.dry_run}, \
+        f"ECH {a.mode}: 改动 {len(changed)} 个产物"
+
+def cmd_cdn_reprobe(env, a):
+    domain = a.domain
+    if not domain: raise CliError(EXIT_USAGE, "需要 --domain")
+    info = {"domain": domain}
+    try: info["addrs"] = sorted({x[4][0] for x in socket.getaddrinfo(domain, 443)})
+    except OSError as e: info["dns_error"] = str(e)
+    r = run(["dig", "+short", "HTTPS", domain], timeout=15) if shutil.which("dig") else None
+    info["https_rr"] = r.stdout.strip() if r else ""
+    if not info["https_rr"]:
+        # 无 dig 时走 DoH JSON 查 HTTPS(type65), 否则会误报"DNS 未见 ech="
+        try:
+            req = urllib.request.Request(
+                "https://cloudflare-dns.com/dns-query?name=" + domain + "&type=HTTPS",
+                headers={"Accept": "application/dns-json", "User-Agent": "mihomo-cli"})
+            ans = json.loads(urllib.request.urlopen(req, timeout=15).read()).get("Answer", [])
+            info["https_rr"] = " ".join(x.get("data", "") for x in ans)
+        except Exception as e:
+            info["https_rr_error"] = str(e)
+    info["ech_in_dns"] = "ech=" in (info["https_rr"] or "")
+    info["hint"] = ("DNS 有 ECH，客户端 ech-opts enable 即可" if info["ech_in_dns"]
+                    else "DNS 未见 ech=，CDN ECH 不会生效；查 Cloudflare ECH 开关")
+    return EXIT_OK, info, json.dumps(info, ensure_ascii=False, indent=2)
+
+def cmd_core(env, a, yes):
+    if a.action == "version":
+        return EXIT_OK, {"kernel": kernel_version(env), "locked": LOCKED_KERNEL}, kernel_version(env)
+    if a.action in ("install", "update"):
+        ver = a.version or LOCKED_KERNEL
+        if not ver.startswith("v"): ver = "v" + ver
+        arch = run(["uname", "-m"]).stdout.strip()
+        asset_arch = {"x86_64": "amd64-compatible", "aarch64": "arm64"}.get(arch)
+        if not asset_arch: raise CliError(EXIT_FAIL, f"不支持架构 {arch}")
+        asset = f"mihomo-linux-{asset_arch}-{ver}.gz"
+        api = f"https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/{ver}"
+        try:
+            req = urllib.request.Request(api, headers={"User-Agent": "mihomo-cli"})
+            rel = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        except Exception as e:
+            raise CliError(EXIT_FAIL, f"查官方 release 失败: {e}")
+        ent = next((x for x in rel.get("assets", []) if x["name"] == asset), None)
+        if not ent: raise CliError(EXIT_NOT_FOUND, f"官方无资产 {asset}")
+        digest = (ent.get("digest") or "").replace("sha256:", "")
+        if not digest and os.environ.get("MIHOMO_ALLOW_UNVERIFIED") != "1":
+            raise CliError(EXIT_FAIL, "官方资产无 sha256 digest，拒绝未校验安装（MIHOMO_ALLOW_UNVERIFIED=1 可放行）")
+        tmp = Path("/tmp") / asset
+        try: urllib.request.urlretrieve(ent["browser_download_url"], tmp)
+        except Exception as e: raise CliError(EXIT_FAIL, f"下载失败: {e}")
+        actual = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        if digest and actual != digest:
+            tmp.unlink(missing_ok=True)
+            raise CliError(EXIT_FAIL, "sha256 校验失败，已丢弃")
+        env.srv.mkdir(parents=True, exist_ok=True)
+        newbin = env.srv / ".mihomo.new"
+        r = run(["bash", "-c", f"gzip -dc {tmp} > {newbin} && chmod +x {newbin}"])
+        if r.returncode != 0: raise CliError(EXIT_FAIL, "解压失败")
+        v = run([str(newbin), "-v"]).stdout
+        if ver[1:] not in v:
+            newbin.unlink(missing_ok=True)
+            raise CliError(EXIT_FAIL, f"新内核版本不符: {v.strip()}")
+        bak = env.srv / ".mihomo.bak"
+        if env.bin.exists(): shutil.copy2(env.bin, bak)
+        os.replace(newbin, env.bin)
+        try:
+            if env.conf.exists() and list(env.configd.glob("*.yaml")):
+                sync(env)
+        except CliError:
+            if bak.exists(): shutil.copy2(bak, env.bin)
+            raise
+        return EXIT_OK, {"kernel": ver, "sha256": actual, "asset": asset}, f"内核已装 {ver} sha256 校验通过"
+    raise CliError(EXIT_USAGE, f"未知 core 动作 {a.action}")
+
+def cmd_uninstall(env, a, yes):
+    if not yes: raise CliError(EXIT_USAGE, "uninstall 必须 --yes")
+    root = env.srv.resolve()
+    if str(root) in ("/", "/root", "/etc", "/usr", "/opt", "/home") or len(root.parts) < 3:
+        raise CliError(EXIT_USAGE, f"拒绝卸载可疑路径: {root}")
+    revoked = 0
+    if not a.keep_shares:
+        try:
+            rows = share_client(env, "list")
+            for r in rows if isinstance(rows, list) else []:
+                share_client(env, "delete", "--token", r["token"]); revoked += 1
+        except CliError as e:
+            if not a.force:
+                raise CliError(EXIT_FAIL, f"吊销分享失败，未卸载: {e.msg}（--force 可跳过）")
+    # 只停 ExecStart 指向本目录的 unit，绝不碰公共分享服务
+    unit = Path(f"/etc/systemd/system/{env.service}.service")
+    stopped = False
+    if unit.exists() and str(root) in unit.read_text(errors="ignore"):
+        run(["systemctl", "disable", "--now", env.service], timeout=30)
+        unit.unlink(missing_ok=True); run(["systemctl", "daemon-reload"]); stopped = True
+    timer = Path("/etc/systemd/system/mihomo-cert-sync.timer")
+    if timer.exists() and str(root) in timer.read_text(errors="ignore"):
+        run(["systemctl", "disable", "--now", "mihomo-cert-sync.timer"], timeout=30)
+        timer.unlink(missing_ok=True)
+        Path("/etc/systemd/system/mihomo-cert-sync.service").unlink(missing_ok=True)
+        run(["systemctl", "daemon-reload"])
+    removed = False
+    if a.purge and root.exists():
+        shutil.rmtree(root); removed = True
+    return EXIT_OK, {"revoked_shares": revoked, "unit_removed": stopped,
+                     "purged": removed, "root": str(root)}, \
+        f"卸载完成: 吊销分享 {revoked} 条, unit={'已删' if stopped else '未动'}, 目录={'已删' if removed else '保留'}"
+
+def cmd_client(env, a, yes):
+    croot = env.cli; prov = croot / "conf" / "providers"; prov.mkdir(parents=True, exist_ok=True)
+    regf = croot / "subscriptions.json"
+    reg = json.loads(regf.read_text()) if regf.exists() else []
+    def save_reg(): regf.write_text(json.dumps(reg, ensure_ascii=False, indent=2))
+    def regen():
+        proxies = []
+        for f in sorted(prov.glob("*.yaml")):
+            d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(f.read_text()))
+            proxies += d.get("proxies") or []
+        names = [p["name"] for p in proxies]
+        cfg = {"mixed-port": int(os.environ.get("MIHOMO_CLIENT_MIXED_PORT", "7890")),
+               "allow-lan": False, "mode": "rule", "log-level": "info", "ipv6": True,
+               "external-controller": os.environ.get("MIHOMO_CLIENT_CONTROLLER", "127.0.0.1:9090"),
+               "secret": os.environ.get("MIHOMO_CLIENT_SECRET", ""),
+               # 无 fallback-filter/respect-rules: 否则 HTTPS(type65) 被丢, ECH 失效
+               "dns": {"enable": True, "ipv6": True, "enhanced-mode": "fake-ip",
+                       "fake-ip-range": "198.18.0.1/16",
+                       "default-nameserver": ["223.5.5.5", "1.1.1.1"],
+                       "nameserver": ["https://dns.alidns.com/dns-query",
+                                      "https://doh.pub/dns-query"],
+                       "proxy-server-nameserver": ["https://dns.alidns.com/dns-query",
+                                                   "223.5.5.5"]},
+               "proxies": proxies,
+               "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": names + ["DIRECT"]}],
+               "rules": ["MATCH,PROXY"]}
+        (croot / "conf").mkdir(parents=True, exist_ok=True)
+        (croot / "conf" / "config.yaml").write_text(
+            yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+        return names
+    if a.action == "import":
+        if a.url:
+            try: text = urllib.request.urlopen(a.url, timeout=30).read().decode()
+            except Exception as e: raise CliError(EXIT_FAIL, f"拉取订阅失败: {e}")
+        elif a.file:
+            if not Path(a.file).exists(): raise CliError(EXIT_NOT_FOUND, a.file)
+            text = Path(a.file).read_text()
+        else: raise CliError(EXIT_USAGE, "client import 需要 --url 或 --file")
+        try: d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(text))
+        except Exception: d = {}
+        proxies = d.get("proxies") if isinstance(d, dict) else None
+        if not proxies:
+            raise CliError(EXIT_FAIL, "订阅里没有 proxies（URI 列表请走客户端面板导入）")
+        # 字段归一: vless/vmess 的 sni -> servername；删 trojan tls 死字段；tuic disable-sni 拒绝
+        for p in proxies:
+            if p.get("type") in ("vless", "vmess") and "sni" in p:
+                p.setdefault("servername", p.pop("sni"))
+            if p.get("type") == "trojan": p.pop("tls", None)
+            if p.get("type") == "tuic" and p.get("disable-sni"):
+                raise CliError(EXIT_FAIL, f"节点 {p.get('name')} 带 disable-sni（强制关证书校验），拒绝导入")
+            p.pop("ws-headers", None)
+        name = a.name or "imported"
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise CliError(EXIT_USAGE, "组名只能字母数字 ._-")
+        (prov / f"{name}.yaml").write_text(yaml.safe_dump({"proxies": proxies}, sort_keys=False, allow_unicode=True))
+        reg = [r for r in reg if r.get("name") != name] + [{"name": name, "source": a.url or a.file}]
+        save_reg(); names = regen()
+        return EXIT_OK, {"group": name, "proxies": len(proxies), "total": len(names)}, \
+            f"已导入 {name}: {len(proxies)} 个节点"
+    if a.action == "list":
+        rows = []
+        for f in sorted(prov.glob("*.yaml")):
+            d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(f.read_text()))
+            rows.append({"group": f.stem, "proxies": len(d.get("proxies") or [])})
+        return EXIT_OK, {"groups": rows}, "\n".join(f"{r['group']}: {r['proxies']}" for r in rows)
+    if a.action == "rename":
+        if not a.name or not a.new: raise CliError(EXIT_USAGE, "client rename --name 旧 --new 新")
+        old = prov / f"{a.name}.yaml"; new = prov / f"{a.new}.yaml"
+        if not old.exists(): raise CliError(EXIT_NOT_FOUND, a.name)
+        if new.exists(): raise CliError(EXIT_CONFLICT, a.new)
+        d = (lambda _d: _d if isinstance(_d, dict) else {})(yaml.safe_load(old.read_text()))
+        for p in d.get("proxies") or []:  # 同步节点名前缀
+            if p["name"].startswith(a.name + "-"):
+                p["name"] = a.new + p["name"][len(a.name):]
+        new.write_text(yaml.safe_dump(d, sort_keys=False, allow_unicode=True)); old.unlink()
+        for r in reg:
+            if r.get("name") == a.name: r["name"] = a.new
+        save_reg(); regen()
+        return EXIT_OK, {"renamed": [a.name, a.new]}, f"已改名 {a.name} -> {a.new}（前缀已同步）"
+    if a.action == "del":
+        if not yes: raise CliError(EXIT_USAGE, "client del 必须 --yes")
+        f = prov / f"{a.name}.yaml"
+        if not f.exists(): raise CliError(EXIT_NOT_FOUND, a.name)
+        f.unlink(); reg = [r for r in reg if r.get("name") != a.name]; save_reg(); regen()
+        return EXIT_OK, {"deleted": a.name}, f"已删除 {a.name}"
+    raise CliError(EXIT_USAGE, f"未知 client 动作 {a.action}")
+
+# ---------------------------------------------------------------- main
+def build_parser():
+    ap = argparse.ArgumentParser(prog="mihomo_cli", description="mihomo-panel 非交互契约")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("catalog"); sub.add_parser("status"); sub.add_parser("validate")
+    sub.add_parser("init")
+    def node_opts(p):
+        p.add_argument("--host", default=""); p.add_argument("--dest", default="")
+        p.add_argument("--domain", default=""); p.add_argument("--cert", default="")
+        p.add_argument("--key", default=""); p.add_argument("--fp", default="chrome")
+        p.add_argument("--ech", default="off", choices=["off", "cdn", "self"])
+        p.add_argument("--ech-query", default="")
+        p.add_argument("--cdn-domain", default=""); p.add_argument("--cdn-port", type=int, default=443)
+        p.add_argument("--port", type=int, default=0)
+        p.add_argument("--port-base", type=int, default=20000)
+        p.add_argument("--allow-blocked", action="store_true")
+    p = sub.add_parser("node"); ns = p.add_subparsers(dest="action", required=True)
+    q = ns.add_parser("add"); q.add_argument("id"); node_opts(q)
+    ns.add_parser("list")
+    q = ns.add_parser("del"); q.add_argument("target")
+    p = sub.add_parser("batch"); node_opts(p)
+    p.add_argument("--select", default=""); p.add_argument("--recommended", action="store_true")
+    p.add_argument("--all", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("share"); p.add_argument("action", choices=["create", "list", "revoke", "refresh", "status"])
+    p.add_argument("--tag", default="all"); p.add_argument("--ttl", type=int, default=86400)
+    p.add_argument("--max-uses", type=int, default=1); p.add_argument("--token", default="")
+    p.add_argument("--all", action="store_true"); p.add_argument("--host", default="")
+    p = sub.add_parser("ech"); p.add_argument("action", choices=["regen"])
+    p.add_argument("--mode", default="cdn", choices=["off", "cdn", "self"])
+    p.add_argument("--domain", default=""); p.add_argument("--query", default="")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("cdn"); p.add_argument("action", choices=["reprobe"])
+    p.add_argument("--domain", default="")
+    p = sub.add_parser("core"); p.add_argument("action", choices=["version", "install", "update"])
+    p.add_argument("--version", default="")
+    p = sub.add_parser("uninstall"); p.add_argument("--purge", action="store_true")
+    p.add_argument("--keep-shares", action="store_true"); p.add_argument("--force", action="store_true")
+    p = sub.add_parser("client"); p.add_argument("action", choices=["import", "list", "rename", "del"])
+    p.add_argument("--url", default=""); p.add_argument("--file", default="")
+    p.add_argument("--name", default=""); p.add_argument("--new", default="")
+    return ap
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in argv; yes = "--yes" in argv
+    argv = [x for x in argv if x not in ("--json", "--yes")]
+    env = Env()
+    try:
+        a = build_parser().parse_args(argv)
+        if a.cmd == "catalog": code, data, text = cmd_catalog(env, a)
+        elif a.cmd == "status": code, data, text = cmd_status(env, a)
+        elif a.cmd == "validate": code, data, text = cmd_validate(env, a)
+        elif a.cmd == "init":
+            ensure_dirs(env); code, data, text = EXIT_OK, {"srv_root": str(env.srv)}, "已初始化"
+        elif a.cmd == "node":
+            if a.action == "add": code, data, text = cmd_node_add(env, a)
+            elif a.action == "list": code, data, text = cmd_node_list(env, a)
+            else: code, data, text = cmd_node_del(env, a, yes)
+        elif a.cmd == "batch": code, data, text = cmd_batch(env, a, yes)
+        elif a.cmd == "share": code, data, text = cmd_share(env, a, yes)
+        elif a.cmd == "ech": code, data, text = cmd_ech_regen(env, a, yes)
+        elif a.cmd == "cdn": code, data, text = cmd_cdn_reprobe(env, a)
+        elif a.cmd == "core": code, data, text = cmd_core(env, a, yes)
+        elif a.cmd == "uninstall": code, data, text = cmd_uninstall(env, a, yes)
+        elif a.cmd == "client": code, data, text = cmd_client(env, a, yes)
+        else: raise CliError(EXIT_USAGE, f"未知命令 {a.cmd}")
+    except CliError as e:
+        if as_json:
+            print(json.dumps({"ok": False, "code": e.code, "error": e.msg, "data": e.data},
+                             ensure_ascii=False))
+        else:
+            print(f"错误[{e.code}]: {e.msg}", file=sys.stderr)
+            if e.data.get("results"):
+                for r in e.data["results"]:
+                    print(("OK " if r["ok"] else "FAIL ") + r["id"], file=sys.stderr)
+        return e.code
+    except SystemExit as e:  # argparse 用法错误统一为 2
+        return EXIT_OK if e.code == 0 else EXIT_USAGE
+    if as_json:
+        print(json.dumps({"ok": code == 0, "code": code, "error": None, "data": data},
+                         ensure_ascii=False))
+    else:
+        print(text)
+    return code
+
+if __name__ == "__main__":
+    sys.exit(main())
