@@ -1061,7 +1061,10 @@ def cmd_client(env, a, yes):
         return names
     if a.action == "import":
         if a.url:
-            try: text = urllib.request.urlopen(a.url, timeout=30).read().decode()
+            # 默认 Python-urllib UA 会被分享域名前的 Cloudflare 403 (实测),
+            # curl 同链接 200。必须带正常 UA。
+            req = urllib.request.Request(a.url, headers={"User-Agent": "mihomo-cli"})
+            try: text = urllib.request.urlopen(req, timeout=30).read().decode()
             except Exception as e: raise CliError(EXIT_FAIL, f"拉取订阅失败: {e}")
         elif a.file:
             if not Path(a.file).exists(): raise CliError(EXIT_NOT_FOUND, a.file)

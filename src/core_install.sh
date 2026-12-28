@@ -787,6 +787,11 @@ proxy-groups: []
 rules:
   - MATCH,DIRECT
 EOF
+    # 隔离/第二实例: 控制器端口可覆盖 (默认 9090 与现网实例撞时 bind 失败,
+    # 服务却报 active, 很难查)。MIHOMO_CTRL_PORT=19091 bash install.sh server
+    if [[ "${MIHOMO_CTRL_PORT:-}" =~ ^[0-9]+$ ]]; then
+        sed -i "s|^external-controller:.*|external-controller: 127.0.0.1:${MIHOMO_CTRL_PORT}|" "$CONF"
+    fi
 fi
 
 # ---------- 替换内核 (保留旧版以便回滚) ----------
