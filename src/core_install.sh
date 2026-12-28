@@ -45,9 +45,40 @@ fi
 #   3. 非交互 (无 TTY) 不提问, 静默用第一个
 #   4. 一个都没有 → 直连, 不打扰
 # 只用于下载路径。
+
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停端口时 curl 全走死代理,
+# 一键第一步就挂。显式设置也要验活: TCP 连不上摘除回落直连/镜像/探测,
+# 连得上原样保留。
+_proxy_alive() { # $1=代理URL; 解析不出 host:port 返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! _proxy_alive "$val"; then
+            warn "代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连/镜像/探测"
+            unset "$var"
+        fi
+    done
+}
+
 _PROXY_CAND=()
 scan_proxy() {
     _PROXY_CAND=()
+    _proxy_sanitize
     [[ -n "${https_proxy:-}${http_proxy:-}${HTTPS_PROXY:-}${HTTP_PROXY:-}" ]] && return 0
     local host port code
     for host in 127.0.0.1 localhost; do
@@ -225,6 +256,7 @@ _route_proxy_from_file() {
 
 # 选一个代理打印到 stdout; 没有可用代理返回 1
 pick_proxy() {
+    _proxy_sanitize
     # 服务端可直接访问上游时优先直连: 不复用客户端的 mixed-port/镜像端口。
     if curl -fsSL --max-time 5 https://api.github.com/ >/dev/null 2>&1; then
         say "直连 GitHub 可用，优先直连"
@@ -234,8 +266,11 @@ pick_proxy() {
     # 用户既然在面板里做过选择, 就不该在这里被再问一遍, 更不该被忽略。
     local _pfx
     if _pfx=$(_route_proxy_from_file); then
-        [[ -n "$_pfx" ]] && say "使用面板设定的下载通道: $_pfx"
-        printf '%s' "$_pfx"; return 0
+        if [[ -z "$_pfx" ]] || _proxy_alive "$_pfx"; then
+            [[ -n "$_pfx" ]] && say "使用面板设定的下载通道: $_pfx"
+            printf '%s' "$_pfx"; return 0
+        fi
+        warn "面板设定的下载代理 $_pfx 连不上 (失效端口?), 本次回落探测/直连"
     fi
     # 非交互: 有环境变量就用, 没有就静默直连 (与 SB 一致)
     if [[ ! -t 0 ]]; then

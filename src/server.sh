@@ -972,9 +972,9 @@ svc_menu() {
     ui_menu 6 "手动上传内核 (下载不通时用)"
     printf "请选择: "; local c; read -r c
     case "$c" in
-        1) systemctl start "$SRV_SERVICE" && print_ok "已启动" ;;
+        1) if "$SRV_BIN" -t -d "$SRV_CONF" >/dev/null 2>&1; then systemctl start "$SRV_SERVICE" && print_ok "已启动"; else print_error "配置检查 (mihomo -t) 未通过, 未启动"; fi ;;
         2) systemctl stop "$SRV_SERVICE" && print_ok "已停止" ;;
-        3) systemctl restart "$SRV_SERVICE" && print_ok "已重启" ;;
+        3) if "$SRV_BIN" -t -d "$SRV_CONF" >/dev/null 2>&1; then systemctl restart "$SRV_SERVICE" && print_ok "已重启"; else print_error "配置检查 (mihomo -t) 未通过, 未重启 (旧进程保持不动)"; fi ;;
         4) systemctl status "$SRV_SERVICE" --no-pager | awk 'NR<=15' ;;
         5) systemctl enable "$SRV_SERVICE" && print_ok "已设置开机自启" ;;
         6) srv_kernel_menu ;;

@@ -106,6 +106,17 @@ lan_sub_is_running() {
 
 lan_dispatch_start() {
     lan_dispatch_init
+    # 已在跑时启动 = 重启加载新代码, 不是再起一个: 旧进程占着原端口,
+    # 直接 lan_pick_port 会换新端口, 旧代码继续在旧端口服务、链接全乱。
+    local _old=""
+    [[ -f "$SUB_STATE_DIR/sub.pid" ]] && _old=$(cat "$SUB_STATE_DIR/sub.pid" 2>/dev/null)
+    if [[ "$_old" =~ ^[0-9]+$ ]] && kill -0 "$_old" 2>/dev/null \
+       && tr '\0' ' ' < "/proc/$_old/cmdline" 2>/dev/null | grep -q lan_server; then
+        kill "$_old" 2>/dev/null
+        local _i; for _i in 1 2 3 4 5; do kill -0 "$_old" 2>/dev/null || break; sleep 1; done
+        rm -f "$SUB_STATE_DIR/sub.pid"
+        print_info "旧分发进程已停, 重新启动加载当前代码"
+    fi
     lan_pick_port || return 1
     local tok; tok=$(lan_sub_token)
     local n

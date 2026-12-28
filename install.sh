@@ -71,6 +71,37 @@ err()  { printf "${RED}[Error]${RESET} %s\n" "$1"; }
 warn() { printf "${YELLOW}[Warn]${RESET} %s\n" "$1"; }
 die()  { err "$1"; exit 1; }
 
+
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停端口时 curl 全走死代理,
+# 一键第一步就挂。显式设置也要验活: TCP 连不上摘除回落直连/镜像/探测,
+# 连得上原样保留。
+_proxy_alive() { # $1=代理URL; 解析不出 host:port 返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! _proxy_alive "$val"; then
+            warn "代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连/镜像/探测"
+            unset "$var"
+        fi
+    done
+}
+
+_proxy_sanitize
 [[ "$(id -u)" == "0" ]] || die "请使用 root 权限运行"
 command -v curl >/dev/null || die "缺少 curl"
 command -v python3 >/dev/null || die "缺少 python3"
@@ -184,7 +215,8 @@ _scan_ports() {
 
 # 找代理。找到就设 _PROXY, 返回 0
 _find_proxy() {
-    # 用户显式设过 -> 不打扰, curl 自己会认
+    # 用户显式设过且验活通过 -> 不打扰, curl 自己会认; 死代理先摘除
+    _proxy_sanitize
     [[ -n "${https_proxy:-}${http_proxy:-}${HTTPS_PROXY:-}${HTTP_PROXY:-}" ]] && return 0
 
     # 上游直连可用时优先直连, 不复用客户端 mixed-port/镜像端口 (服务端场景)
@@ -623,7 +655,14 @@ auto_update() {
     local cache="$root/.version-check" now last
     now=$(date +%s)
     last=$(head -1 "$cache" 2>/dev/null | tr -dc '0-9')
-    if [[ -n "$last" ]] && (( now - last < 300 )); then
+    # 本地文件哈希不过 = 旧缓存/半成品, 5 分钟缓存与 VERSION 探针都不能
+    # 把修复挡掉 (新 install.sh 配旧文件静默装旧版的同类坑)。
+    local _hash_ok=1
+    if [[ -f "$root/src/SHA256SUMS" ]] && ! (cd "$root" && sha256sum -c --quiet src/SHA256SUMS 2>/dev/null); then
+        _hash_ok=0
+        warn "本地面板文件校验不过 (旧缓存/损坏), 强制重新拉取修复"
+    fi
+    if (( _hash_ok )) && [[ -n "$last" ]] && (( now - last < 300 )); then
         return 10
     fi
 
@@ -632,10 +671,13 @@ auto_update() {
     cur=$(head -1 "$root/src/VERSION" 2>/dev/null | tr -d '[:space:]')
     if rem=$(_probe_version) && [[ -n "$rem" ]]; then
         printf '%s\n' "$now" > "$cache" 2>/dev/null || true
-        if [[ "$cur" == "$rem" ]]; then
+        if [[ "$cur" == "$rem" ]] && (( _hash_ok )); then
             return 10          # 已是最新, 一个文件都不用下
         fi
         say "面板有新版本 (${cur:-未知} → $rem), 正在更新…"
+    elif (( ! _hash_ok )); then
+        # 本地已坏且探针不通: 仍试整包/镜像修复, 别带着坏文件进面板
+        warn "版本探针不通, 但本地文件已损坏, 尝试修复拉取"
     else
         printf '%s\n' "$now" > "$cache" 2>/dev/null || true
         warn "暂时连不上 GitHub, 跳过更新 (不影响使用)"
@@ -683,6 +725,15 @@ auto_update() {
     fi
     ok "已自动更新到最新版本  [$((SECONDS - t0))s]"
     [[ -n "$bak" ]] && say "旧版本备份: $bak"
+    # 常驻分发进程跑的是旧代码 (lan_server.py), 只换文件不重启等于没更新:
+    # 停掉旧进程并提示在面板重新启动 (端口/token 不变, 设备链接不失效)。
+    local _pidf="$root/share-state/sub.pid" _pid=""
+    [[ -f "$_pidf" ]] && _pid=$(cat "$_pidf" 2>/dev/null)
+    if [[ "$_pid" =~ ^[0-9]+$ ]] && kill -0 "$_pid" 2>/dev/null \
+       && tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q lan_server; then
+        kill "$_pid" 2>/dev/null; rm -f "$_pidf"
+        warn "旧局域网分发进程已停 (加载新代码), 请在面板菜单重新启动分发"
+    fi
     return 0
 }
 

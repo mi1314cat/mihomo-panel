@@ -1819,9 +1819,9 @@ svc_menu() {
     printf "  ${CYAN}请选择${RESET}: "; local c; read -r c
     c=$(clean_input "$c")
     case "$c" in
-        1) systemctl start "$CLI_SERVICE" && print_ok "已启动" ;;
+        1) if "$CLI_BIN" -t -d "$CLI_CONF" >/dev/null 2>&1; then systemctl start "$CLI_SERVICE" && print_ok "已启动"; else print_error "配置检查 (mihomo -t) 未通过, 未启动"; fi ;;
         2) systemctl stop "$CLI_SERVICE" && print_ok "已停止" ;;
-        3) systemctl restart "$CLI_SERVICE" && print_ok "已重启" ;;
+        3) if "$CLI_BIN" -t -d "$CLI_CONF" >/dev/null 2>&1; then systemctl restart "$CLI_SERVICE" && print_ok "已重启"; else print_error "配置检查 (mihomo -t) 未通过, 未重启 (旧进程保持不动)"; fi ;;
         4) systemctl status "$CLI_SERVICE" --no-pager | awk 'NR<=12' ;;
         5) systemctl enable "$CLI_SERVICE" && print_ok "已设置开机自启" ;;
         6) kernel_upload_menu ;;
