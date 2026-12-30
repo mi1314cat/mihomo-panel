@@ -10,6 +10,12 @@
 # =============================================================
 set -euo pipefail
 
+if [[ -z "${HOME:-}" ]]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+    [[ -n "$HOME" ]] || HOME=/root
+    export HOME
+fi
+
 INSTALL_DIR="${INSTALL_DIR:-/root/catmi/mihomo}"
 SERVICE_NAME="${SERVICE_NAME:-mihomo}"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"

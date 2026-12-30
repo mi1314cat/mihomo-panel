@@ -84,13 +84,13 @@ CATALOG = {
  "anytls":         ("AnyTLS", "anytls", "low", True, "cert", "", "alpn 显式 h2,http/1.1"),
  "ss":             ("Shadowsocks", "ss", "high", False, "none", "", "无伪装"),
  "ss-2022-multi":  ("SS2022 多用户", "ss", "medium", False, "none", "1.19.34", "users map, 2022-blake3"),
- "snell":          ("Snell v4", "snell", "medium", True, "none", "", "老客户端兼容"),
- "snell-v6":       ("Snell v6 default", "snell", "low", True, "none", "1.19.34", "加密+整形, PSK 12-255, 禁 obfs"),
- "snell-v6-unshaped": ("Snell v6 unshaped", "snell", "medium", False, "none", "1.19.34", "加密不整形"),
+ "snell":          ("Snell v4", "snell", "medium", True, "none", "", "老客户端兼容; UDP走TCP隧道(UoT),无UDP监听属正常"),
+ "snell-v6":       ("Snell v6 default", "snell", "low", True, "none", "1.19.34", "加密+整形, PSK 12-255, 禁 obfs; UDP=UoT无UDP监听"),
+ "snell-v6-unshaped": ("Snell v6 unshaped", "snell", "medium", False, "none", "1.19.34", "加密不整形; UDP=UoT无UDP监听"),
  "mieru":          ("Mieru TCP", "mieru", "low", True, "none", "", "LOW+STANDARD, 两端时钟需同步"),
  "mieru-udp":      ("Mieru UDP", "mieru", "medium", False, "none", "", "需放行 UDP"),
- "sudoku":         ("Sudoku v1", "sudoku", "medium", True, "none", "", "httpmask legacy, padding 2/7"),
- "sudoku-v2":      ("Sudoku v2", "sudoku", "low", True, "none", "1.19.36", "X25519, users 判版, httpmask 写了才启用"),
+ "sudoku":         ("Sudoku v1", "sudoku", "medium", True, "none", "", "httpmask legacy, padding 2/7; UDP走TCP(UoT),无UDP监听属正常"),
+ "sudoku-v2":      ("Sudoku v2", "sudoku", "low", True, "none", "1.19.36", "X25519, users 判版, httpmask 写了才启用; udp-mode on=原生UDP监听"),
  "naive":          ("Naive HTTPS", "naive", "low", True, "cert", "1.19.36", "证书有效期必须 <=365 天"),
  "naive-quic":     ("Naive QUIC", "naive", "medium", False, "cert", "1.19.36", "h3, bbr"),
 }
@@ -192,15 +192,135 @@ def kv(out, key):
     m = re.search(rf"^{re.escape(key)}:\s*\"?([^\"\n]+)\"?\s*$", out, re.M)
     return m.group(1).strip() if m else ""
 
+
+# ---- 真证书自动发现：无域名建 TLS 节点时优先用本机已有真证书，
+# 禁止静默落到 self-signed.invalid 占位；无真证书才自签并显式警告。
+CERT_NOTICE = {"mode": "", "domain": "", "warning": ""}
+
+def _cert_info(path):
+    r = run(["openssl", "x509", "-in", str(path), "-noout", "-subject",
+             "-issuer", "-enddate", "-ext", "subjectAltName"], timeout=10)
+    if r.returncode != 0:
+        r = run(["openssl", "x509", "-in", str(path), "-noout", "-subject",
+                 "-issuer", "-enddate"], timeout=10)
+        if r.returncode != 0: return None
+    subj = re.search(r"subject=(.*)", r.stdout); iss = re.search(r"issuer=(.*)", r.stdout)
+    sans = [d.lower() for d in re.findall(r"DNS:([A-Za-z0-9.*-]+)", r.stdout)]
+    exp = None
+    m = re.search(r"notAfter=(.*)", r.stdout)
+    if m:
+        try:
+            from datetime import datetime, timezone
+            exp = datetime.strptime(m.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        except Exception: pass
+    from datetime import datetime, timezone
+    trusted = bool(subj and iss and subj.group(1).strip() != iss.group(1).strip()
+                   and sans and (exp is None or exp > datetime.now(timezone.utc)))
+    domains = [d for d in sans if not d.startswith("*.") and not d.endswith(".invalid")
+               and d != "example.com"]
+    return {"sans": sans, "domains": domains, "trusted": trusted and bool(domains),
+            "expires": exp}
+
+def _pair_key(cert):
+    d, base = Path(cert).parent, Path(cert).name
+    stem = re.sub(r"\.(crt|pem|cer)$", "", base)
+    for cand in (d/"privkey.pem", d/(stem+".key"), d/"key.pem",
+                 d/(stem.replace("fullchain","privkey")+".pem"),
+                 d/(stem.replace("cert","key")+".pem"), d/(stem+"-key.pem")):
+        if cand != Path(cert) and cand.is_file(): return cand
+    return None
+
+def find_real_cert(env, domain=""):
+    """扫 letsencrypt/acme/catmi 已有真证书（issuer!=subject、未过期、
+    SAN 非占位）。domain 给定时只认覆盖该域名的；否则取到期最晚者。
+    返回 (cert, key, sni) 或 None。MIHOMO_CERT_SEARCH 可覆盖搜索根。"""
+    roots = [x for x in os.environ.get("MIHOMO_CERT_SEARCH", "").split(":") if x] or \
+        ["/etc/letsencrypt/live", str(Path.home()/".acme.sh"), "/root/.acme.sh",
+         "/root/catmi"]
+    pats = ("*/fullchain.pem", "*/cert.pem", "*/*.crt", "*/*.cer",
+            "*/*/*.crt", "*/*/fullchain.pem", "*.crt", "*.pem")
+    seen, cands = set(), []
+    for root in roots:
+        if not Path(root).is_dir(): continue
+        for pat in pats:
+            for f in sorted(glob.glob(str(Path(root)/pat)))[:300]:
+                if re.search(r"(privkey|[-_.]key\b|key[-_.])", Path(f).name, re.I): continue
+                rp = os.path.realpath(f)
+                if rp in seen: continue
+                seen.add(rp)
+                info = _cert_info(f)
+                if not info or not info["trusted"]: continue
+                key = _pair_key(f)
+                if not key: continue
+                if domain:
+                    ok = domain in info["sans"] or any(
+                        d.startswith("*.") and domain.endswith(d[1:]) for d in info["sans"])
+                    if not ok: continue
+                    sni = domain
+                else:
+                    sni = info["domains"][0]
+                catmi_score = 1 if "/catmi/" in f else 0
+                cands.append((catmi_score, info["expires"] is not None, info["expires"], f, str(key), sni))
+    if not cands: return None
+    cands.sort(key=lambda x: (x[0], x[1]))
+    _s, _h, _e, cert, key, sni = cands[-1]
+    return cert, key, sni
+
+def _install_real_cert(env, cert, key, sni):
+    """复制真证书到内核可读路径 conf/certs/real-<sni>.crt/.key（续期后
+    重新建节点或跑 cert 刷新会重拷；源路径记在 .src 供 hook 定位）。"""
+    env.certs.mkdir(parents=True, exist_ok=True)
+    crt = env.certs / f"real-{sni}.crt"; k = env.certs / f"real-{sni}.key"
+    for src, dst, mode in ((cert, crt, 0o644), (key, k, 0o600)):
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        shutil.copyfile(src, tmp); os.chmod(tmp, mode); os.replace(tmp, dst)
+    (env.certs / f"real-{sni}.src").write_text(f"{cert}\n{key}\n")
+    return str(crt), str(k)
+
 def ensure_cert(env, domain, host, cert="", key=""):
     """返回 (cert_path, key_path, sni, trusted)。自签固定 365 天（Naive 硬限）。"""
     if cert and key:
         if not Path(cert).exists() or not Path(key).exists():
             raise CliError(EXIT_NOT_FOUND, "证书/私钥文件不存在")
-        return cert, key, domain or host, True
+        info = _cert_info(cert)
+        sni = domain or (info["domains"][0] if info and info["domains"] else host)
+        trusted = bool(info["trusted"]) if info else True
+        # SAFE_PATHS: 内核只读 -d(conf/) 内证书。显式 --cert 在 conf/ 外
+        # (如 /etc/letsencrypt) 必须复制进 conf/certs 再引用, 否则 listener
+        # 起不来 (清装实测 13 档因此失败)。已在 conf/ 内直用不复制。
+        conf_root = os.path.realpath(env.conf)
+        def _inside(p):
+            rp = os.path.realpath(p)
+            return rp == conf_root or rp.startswith(conf_root + os.sep)
+        if _inside(cert) and _inside(key):
+            return cert, key, sni, trusted
+        import hashlib
+        tag = hashlib.sha256(os.path.realpath(cert).encode()).hexdigest()[:8]
+        stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(cert).stem) or "cert"
+        env.certs.mkdir(parents=True, exist_ok=True)
+        crt = env.certs / f"explicit-{stem}-{tag}.crt"
+        k = env.certs / f"explicit-{stem}-{tag}.key"
+        for src, dst, mode in ((cert, crt, 0o644), (key, k, 0o600)):
+            tmp = dst.with_suffix(dst.suffix + ".tmp")
+            shutil.copyfile(src, tmp); os.chmod(tmp, mode); os.replace(tmp, dst)
+        (env.certs / f"explicit-{stem}-{tag}.src").write_text(f"{cert}\n{key}\n")
+        CERT_NOTICE.update(mode="explicit-cert", domain=sni, warning="")
+        return str(crt), str(k), sni, trusted
     if bool(cert) != bool(key):
         raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
+    # 无显式证书：先找本机真证书（给了域名找覆盖该域名的，
+    # 没给域名自动选真证书域名），找到就用真证书、客户端正常校验。
+    found = find_real_cert(env, domain)
+    if found:
+        crt_r, key_r, sni_r = found
+        crt_i, key_i = _install_real_cert(env, crt_r, key_r, sni_r)
+        CERT_NOTICE.update(mode="real-cert", domain=sni_r, warning="")
+        return crt_i, key_i, sni_r, True
     sni = domain or "self-signed.invalid"
+    CERT_NOTICE.update(mode="self-signed", domain=sni, warning=(
+        f"警告：本机未找到可用真证书，已自签证书（SNI={sni}），"
+        "客户端将跳过证书校验（skip-cert-verify）；"
+        "请申请真证书后重建节点，不要长期使用占位/自签。"))
     crt = env.certs / "cli-self.crt"; k = env.certs / "cli-self.key"
     if crt.exists() and k.exists():
         # 有效期 >365 天的旧自签会让 Naive 被 Chromium 拒绝，强制重签
@@ -277,7 +397,7 @@ def build(env, nid, port, opts):
             P["ech-opts"] = {"enable": True,
                              "query-server-name": opts["ech_query"] or "cloudflare-ech.com"}
         elif mode == "self":
-            plain = opts["domain"] or "self-signed.invalid"
+            plain = opts["domain"] or CERT_NOTICE.get("domain") or "self-signed.invalid"
             out = gen(env, "ech-keypair", plain)
             cfg = kv(out, "Config")
             m = re.search(r"(-----BEGIN ECH KEYS-----.*?-----END ECH KEYS-----)", out, re.S)
@@ -448,8 +568,10 @@ def build(env, nid, port, opts):
     elif nid in ("snell", "snell-v6", "snell-v6-unshaped"):
         ver = 4 if nid == "snell" else 6
         psk = secrets.token_hex(16)  # 32 字节，满足 v6 12-255
+        # udp:true = UDP over TCP 隧道 (官方 wiki 明示), 服务端不开 UDP
+        # 套接字; ss 无 UDP 监听属正常, UDP 转发实测通。勿删此标记。
         L.update(type="snell", listen="::", psk=psk, version=ver, udp=True)
-        P.update(type="snell", psk=psk, version=ver, reuse=True)  # 客户端显式 version
+        P.update(type="snell", psk=psk, version=ver, udp=True, reuse=True)  # 客户端显式 version+udp
         if ver == 6:
             mode = "unshaped" if nid.endswith("unshaped") else "default"
             L["mode"] = mode; P["mode"] = mode  # 两侧一致；v6 禁 obfs http/tls
@@ -466,7 +588,9 @@ def build(env, nid, port, opts):
         L.update(type="sudoku", listen="::", key=key, **{"aead-method": "chacha20-poly1305",
                  "padding-min": 2, "padding-max": 7, "table-type": "prefer_ascii",
                  "handshake-timeout": 5, "enable-pure-downlink": False, "httpmask": hm})
-        P.update(type="sudoku", key=key, **{"aead-method": "chacha20-poly1305",
+        # v1 无 udp-mode 字段: UDP 走 TCP 会话 (UoT), 服务端不开 UDP
+        # 套接字属正常; 客户端必须显式 udp:true 才提供 UDP 转发。
+        P.update(type="sudoku", key=key, udp=True, **{"aead-method": "chacha20-poly1305",
                  "padding-min": 2, "padding-max": 7, "table-type": "prefer_ascii",
                  "enable-pure-downlink": False, "httpmask": dict(hm)})
     elif nid == "sudoku-v2":
@@ -480,7 +604,7 @@ def build(env, nid, port, opts):
                  users=[{"key": cred, "alias": "user1"}],
                  **{"padding-rate": 0.1, "udp-mode": "on",
                     "httpmask": {"disable": False}})
-        P.update(type="sudoku", key=upriv, **{"server-key": spub, "padding-rate": 0.1,
+        P.update(type="sudoku", key=upriv, udp=True, **{"server-key": spub, "padding-rate": 0.1,
                  "udp-mode": "on", "conns": 2, "table-type": "prefer_ascii",
                  "httpmask": {"disable": False}})
     elif nid in ("naive", "naive-quic"):
@@ -550,7 +674,7 @@ def sync(env, require_bound_ports=()):
                 raise CliError(EXIT_FAIL, f"端口未绑上: {list(require_bound_ports)}")
     return {"restarted": restarted, "no_service": env.no_service}
 
-def add_node(env, nid, opts):
+def add_node(env, nid, opts, refresh=True):
     nid = canon(nid)
     ensure_dirs(env)
     label, mproto, risk, _d, need, _m, note = CATALOG[nid]
@@ -575,6 +699,10 @@ def add_node(env, nid, opts):
         except CliError: pass
         raise
     return {"id": nid, "label": label, "risk": risk, "port": port,
+            "share_refresh": refresh_shares(env) if refresh else {"ok": True, "deferred": True},
+            "cert_mode": CERT_NOTICE.get("mode", ""),
+            "cert_domain": CERT_NOTICE.get("domain", ""),
+            "warnings": [CERT_NOTICE["warning"]] if CERT_NOTICE.get("warning") else [],
             "extra_ports": extra, "fragment": str(frag), "product": str(outf),
             "name": P["name"], **s}
 
@@ -615,7 +743,8 @@ def del_node(env, frag_name):
         try: sync(env)
         except CliError: pass
         raise
-    return {"deleted": frag.name, "products_removed": [Path(f).name for f, _ in removed], **s}
+    return {"deleted": frag.name, "products_removed": [Path(f).name for f, _ in removed],
+            "share_refresh": refresh_shares(env), **s}
 
 # ---------------------------------------------------------------- share
 def share_client(env, *args):
@@ -631,6 +760,42 @@ def share_content(env, tag="all"):
     if r.returncode != 0 or not r.stdout.strip():
         raise CliError(EXIT_FAIL, f"分享内容生成失败: {(r.stderr or r.stdout)[-400:]}")
     return r.stdout
+
+def refresh_shares(env):
+    """节点增删/改端点后刷新全部 active 分享内容 (token/TTL/次数不变)。
+
+    此前 add/del/set-endpoint 不收口: 已发 all 分享继续发旧集合
+    (新节点不在、已删节点还在、Argo 端点不更新), 2026-12-30 实测复现。
+    分享服务不可用时不回滚节点操作, 但如实上报 ok=False, 零假成功。
+    tag 对应节点已删光的分享直接吊销, 不留死链接。
+    """
+    try:
+        rows = share_client(env, "list")
+    except CliError as e:
+        return {"ok": False, "refreshed": 0, "revoked": 0, "error": e.msg}
+    refreshed = revoked = 0; errors = []
+    for r in rows if isinstance(rows, list) else []:
+        if not r.get("enabled", True) or r.get("state") in ("disabled", "destroyed", "expired"):
+            continue
+        tag = (r.get("meta") or {}).get("tag", "all")
+        try:
+            content = share_content(env, tag)
+        except CliError:
+            try:
+                share_client(env, "delete", "--token", r["token"]); revoked += 1
+            except CliError as e:
+                errors.append(f"{tag}: {e.msg}")
+            continue
+        tmp = env.srv / ".share-content.tmp"; tmp.write_text(content)
+        try:
+            share_client(env, "update", "--token", r["token"], "--content-file", str(tmp))
+            refreshed += 1
+        except CliError as e:
+            errors.append(f"{tag}: {e.msg}")
+        finally:
+            tmp.unlink(missing_ok=True)
+    return {"ok": not errors, "refreshed": refreshed, "revoked": revoked,
+            **({"errors": errors} if errors else {})}
 
 # ---------------------------------------------------------------- commands
 def opts_from(a, env):
@@ -686,10 +851,25 @@ def cmd_capabilities(env, a):
     cmds = {
         "status": {"supported": True},
         "catalog": {"supported": True},
-        "node.add": {"supported": True},
-        "node.del": {"supported": True},
-        "share.create": {"supported": True},
+        "validate": {"supported": True, "note": "只合并+校验+mihomo -t，不重启服务"},
+        "node.add": {"supported": True, "note": "成功后自动刷新 active 分享内容，data.share_refresh 如实上报"},
+        "node.list": {"supported": True},
+        "node.del": {"supported": True, "note": "必须 --yes；成功后自动刷新分享，tag 节点删光的分享自动吊销"},
+        "batch": {"supported": True, "note": "--recommended/--all/--select 三选一，--dry-run 只出计划"},
+        "share.create": {"supported": True, "note": "--tag all|协议前缀(reality/trojan/vless)|变体名(vless-ws)|精确桶名；--ttl 秒，默认 86400；--max-uses 默认 1"},
         "share.list": {"supported": True},
+        "share.revoke": {"supported": True, "note": "必须 --yes，--token 或 --all"},
+        "share.refresh": {"supported": True},
+        "share.status": {"supported": True},
+        "ech.regen": {"supported": True, "note": "--dry-run 先看；非 dry-run 必须 --yes"},
+        "cdn.reprobe": {"supported": True},
+        "core.version": {"supported": True},
+        "core.install": {"supported": True},
+        "core.update": {"supported": True},
+        "client.import": {"supported": True},
+        "client.list": {"supported": True},
+        "client.rename": {"supported": True},
+        "client.del": {"supported": True, "note": "必须 --yes"},
         "server.node.set-endpoint": {
             "supported": True,
             "note": "只改客户端产物 proxies 的 server/port/sni/host（Argo 隧道域名），"
@@ -802,11 +982,13 @@ def cmd_node_set_endpoint(env, a):
     except Exception as e:
         target_file.write_bytes(backup)
         raise CliError(EXIT_FAIL, f"写客户端产物失败，已回滚: {e}")
+    sr = refresh_shares(env)
     data = {"name": target_proxy.get("name"), "type": proto,
             "network": network, "server": server, "sni": sni, "port": port,
             "previous": prev, "product": str(target_file),
             "server_config_changed": False, "restarted": False,
-            "share_refresh_required": True}
+            "share_refresh": sr,
+            "share_refresh_required": not sr.get("ok")}
     return EXIT_OK, data, (f"已把节点 {name} 客户端端点改为 {server}:{port}"
                            f"（sni={sni}）；服务端监听未改、未重启")
 
@@ -831,11 +1013,12 @@ def cmd_batch(env, a, yes):
     for i in ids:
         o = dict(opts); o["port"] = 0
         try:
-            d = add_node(env, i, o); results.append({"id": i, "ok": True, **d})
+            d = add_node(env, i, o, refresh=False); results.append({"id": i, "ok": True, **d})
         except CliError as e:
             results.append({"id": i, "ok": False, "code": e.code, "error": e.msg})
     ok = sum(1 for r in results if r["ok"])
-    data = {"results": results, "ok": ok, "total": len(results)}
+    data = {"results": results, "ok": ok, "total": len(results),
+            "share_refresh": refresh_shares(env) if ok else {"ok": True, "refreshed": 0}}
     text = "\n".join(f"{'OK ' if r['ok'] else 'FAIL'} {r['id']}" +
                      (f" :{r['port']}" if r["ok"] else f" {r['error']}") for r in results)
     if ok == len(results): return EXIT_OK, data, text
@@ -843,8 +1026,25 @@ def cmd_batch(env, a, yes):
     raise CliError(EXIT_FAIL, f"批量全部失败 0/{len(results)}", data)
 
 def cmd_validate(env, a):
-    s = sync(env)
-    return EXIT_OK, {"valid": True, **s}, "配置校验通过"
+    # validate 只校验不重启 (此前走 sync 会重启现网服务, 名实不符;
+    # PCC/巡检调用 validate 不应打断在连节点)。合并产物仍写盘,
+    # 与 add/del 的 sync 共用同一合并+严格校验+mihomo -t 路径。
+    ensure_dirs(env)
+    if not env.bin.exists():
+        raise CliError(EXIT_FAIL, f"内核不存在: {env.bin}")
+    r = run(["python3", str(SRC / "lib" / "merge.py"), "--conf", str(env.conf)])
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"合并失败: {(r.stdout + r.stderr)[-500:]}")
+    r = run(["python3", str(SRC / "lib" / "validate.py"), "--conf", str(env.conf),
+             "--bin", str(env.bin)])
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"严格校验失败: {(r.stdout + r.stderr)[-800:]}")
+    r = run([str(env.bin), "-t", "-d", str(env.conf)], timeout=30)
+    if r.returncode != 0:
+        raise CliError(EXIT_FAIL, f"mihomo -t 失败: {(r.stdout + r.stderr)[-500:]}")
+    return EXIT_OK, {"valid": True, "restarted": False,
+                     "no_service": env.no_service,
+                     "nodes": len(list_nodes(env))}, "配置校验通过（未重启）"
 
 def cmd_share(env, a, yes):
     if a.action == "status":
@@ -853,6 +1053,7 @@ def cmd_share(env, a, yes):
         d = share_client(env, "list"); return EXIT_OK, {"shares": d}, json.dumps(d, ensure_ascii=False)
     if a.action == "create":
         ensure_dirs(env)
+        if a.all: a.tag = "all"
         content = share_content(env, a.tag)
         tmp = env.srv / ".share-content.tmp"; tmp.write_text(content)
         try:
@@ -877,14 +1078,10 @@ def cmd_share(env, a, yes):
         d = share_client(env, "delete", "--token", a.token)
         return EXIT_OK, d, "已吊销"
     if a.action == "refresh":
-        rows = share_client(env, "list"); n = 0
-        for r in rows if isinstance(rows, list) else []:
-            tag = (r.get("meta") or {}).get("tag", "all")
-            tmp = env.srv / ".share-content.tmp"; tmp.write_text(share_content(env, tag))
-            try: share_client(env, "update", "--token", r["token"], "--content-file", str(tmp))
-            finally: tmp.unlink(missing_ok=True)
-            n += 1
-        return EXIT_OK, {"refreshed": n}, f"已刷新 {n} 条"
+        d = refresh_shares(env)
+        if not d.get("ok"):
+            raise CliError(EXIT_FAIL, f"分享刷新部分失败: {d}", d)
+        return EXIT_OK, d, f"已刷新 {d['refreshed']} 条"
     raise CliError(EXIT_USAGE, f"未知 share 动作 {a.action}")
 
 def cmd_ech_regen(env, a, yes):
@@ -898,6 +1095,8 @@ def cmd_ech_regen(env, a, yes):
             if p.get("type") not in ("vless", "vmess", "trojan", "hysteria2", "tuic", "anytls"):
                 continue
             if p.get("reality-opts"): continue  # ECH 与 REALITY 互斥
+            if not (p.get("servername") or p.get("sni")): continue  # 无 TLS/SNI (如 vless-enc) 加 ECH 无意义且误导
+            if (p.get("network") or "tcp") in ("mkcp", "mekya", "kcp"): continue  # UDP 传输无 TLS ClientHello
             old = p.get("ech-opts")
             if a.mode == "off": p.pop("ech-opts", None)
             elif a.mode == "cdn":
@@ -919,7 +1118,9 @@ def cmd_ech_regen(env, a, yes):
             if p.get("ech-opts") != old:
                 changed.append(Path(f).name)
         if not a.dry_run:
-            Path(f).write_text(yaml.safe_dump(d, sort_keys=False, allow_unicode=True))
+            header = "".join(line for line in Path(f).read_text(errors="ignore").splitlines(True)
+                             if line.startswith("#"))
+            Path(f).write_text(header + yaml.safe_dump(d, sort_keys=False, allow_unicode=True))
     if not a.dry_run and changed:
         sync(env)
     return EXIT_OK, {"mode": a.mode, "changed": changed, "dry_run": a.dry_run}, \
@@ -1172,8 +1373,19 @@ def cmd_client(env, a, yes):
     raise CliError(EXIT_USAGE, f"未知 client 动作 {a.action}")
 
 # ---------------------------------------------------------------- main
+_AS_JSON = False
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # --json 契约: stdout 只输出一个 JSON 信封, 用法错误也不例外
+        # (此前 argparse 打纯文本 usage, PCC 的 JSON 解析直接崩)。
+        if _AS_JSON:
+            print(json.dumps({"ok": False, "code": EXIT_USAGE,
+                              "error": message, "data": {}}, ensure_ascii=False))
+            raise SystemExit(EXIT_USAGE)
+        super().error(message)
+
 def build_parser():
-    ap = argparse.ArgumentParser(prog="mihomo_cli", description="mihomo-panel 非交互契约")
+    ap = _Parser(prog="mihomo_cli", description="mihomo-panel 非交互契约")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("catalog"); sub.add_parser("status"); sub.add_parser("validate")
     sub.add_parser("capabilities")
@@ -1222,7 +1434,8 @@ def build_parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    as_json = "--json" in argv; yes = "--yes" in argv
+    global _AS_JSON
+    as_json = "--json" in argv; yes = "--yes" in argv; _AS_JSON = as_json
     argv = [x for x in argv if x not in ("--json", "--yes")]
     env = Env()
     try:

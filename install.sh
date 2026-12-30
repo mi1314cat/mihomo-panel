@@ -10,6 +10,13 @@
 # =============================================================
 set -uo pipefail
 
+# remote-mcp/cron 等无 HOME 环境下 set -u 会直接炸 (实测 HOME: unbound variable)
+if [[ -z "${HOME:-}" ]]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+    [[ -n "$HOME" ]] || HOME=/root
+    export HOME
+fi
+
 REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main}"
 
 # 镜像链: 国内机器经常连不上 github.com, 单个镜像又不够稳, 所以按顺序全试一遍。

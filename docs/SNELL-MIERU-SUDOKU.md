@@ -31,6 +31,16 @@ Mihomo v1.19.32 已经提供三个协议的**服务端 listener 和客户端 pro
 
 因此不引入额外进程、不新增 systemd 单元、不改变现有节点文件与分享格式。
 
+> **UDP 监听语义（2026-12-30 RN 实测钉死）**：Snell（v3+）与 Sudoku v1 的
+> `udp: true` 是 **UDP over TCP 隧道**，服务端**不开 UDP 套接字**，
+> `ss` 看不到 UDP 监听属正常，不等于 UDP 不通——RN 现网
+> Snell 20023/20024/20025、Sudoku v1 20028 均以 SOCKS5 UDP DNS 回包实测通。
+> Sudoku v2 `udp-mode: "on"` 才是原生 UDP（20029 有 UDP 监听）；
+> `udp-mode: "off"` 则 UDP 也走 TCP 会话。真正会丢 UDP 的是**客户端漏写
+> `udp: true`**（all.sh / Sudoku.sh 独立路径曾漏写 Sudoku v1 客户端，
+> 已修并由 validate.py 告警 + tests/test_udp_semantics.py 防复发）。
+> 审计时不要再把「标 udp:true 但无 UDP 监听」当故障，更不要删标记。
+
 ## 2. 入口
 
 服务端：

@@ -1895,6 +1895,7 @@ EOF
 
 g_snell() {
     # v1.19.32 实测: v3/v4/v5 + obfs http/tls + UDP + reuse 全部可用。
+    # 注意 udp:true 是 UDP over TCP 隧道, 服务端不开 UDP 套接字属正常。
     # 批量走最稳的一档: v4 + UDP + 无 obfs; PSK 用 UUID 去掉连字符。
     local psk="${UUID//-/}"
 NODE_TAG="$(m_node_tag Snell "$1" plain)"
@@ -2050,6 +2051,7 @@ proxies:
     type: sudoku
     server: $PUBLIC_IP
     port: $2
+    udp: true
     key: "$key"
     aead-method: chacha20-poly1305
     padding-min: 2

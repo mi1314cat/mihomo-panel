@@ -7,6 +7,8 @@
 #   listener/inbound/snell.go  —— psk / version / udp / mode / obfs-opts
 #   adapter/outbound/snell.go  —— psk / version / udp / reuse / mode / obfs-opts
 #   实测：v3 / v4 / v5、obfs http / tls、reuse、UDP、IPv6 全部可用；
+#   udp:true = UDP over TCP 隧道 (官方定义), 服务端不开 UDP 套接字,
+#   ss 看不到 UDP 监听属正常, 不等于 UDP 不通 (2026-12-30 RN 实测)。
 #   v6 (mode default/unshaped/unsafe-raw) 需要内核 >= v1.19.34。
 #
 # 端口/片段/产物/分享全部沿用项目现有约定：

@@ -655,6 +655,14 @@ def _check_snell_common(d: dict, w: str, r: Report, listener: bool) -> None:
                 r.err(w, "snell v6 不支持 http/tls obfs（v6 用 PSK 派生整形替代）")
     if listener and "reuse" in d:
         r.warn(w, "reuse 只在 snell 客户端 (proxy) 生效，listener 上写了也不会读")
+    # udp 语义: Snell 的 udp:true 是 UDP over TCP 隧道, 服务端不开 UDP
+    # 套接字属正常 (2026-12-30 RN 实测 UDP DNS 回包通)。真正会丢 UDP 的
+    # 是客户端漏写 udp:true (内核默认关) 或 listener 显式 udp:false。
+    if not listener and v >= 3 and not d.get("udp"):
+        r.warn(w, "snell 客户端未写 udp: true —— UDP 转发(UoT)不会提供；"
+                  "服务端无 UDP 监听是正常的，不要靠删标记解决")
+    if listener and d.get("udp") is False:
+        r.warn(w, "snell listener udp: false —— UDP over TCP 已关闭，节点为 TCP only")
 
 
 def _check_mieru_common(d: dict, w: str, r: Report, listener: bool) -> None:
@@ -712,6 +720,14 @@ def _check_sudoku_common(d: dict, w: str, r: Report, listener: bool) -> None:
     if not str(d.get("key") or "").strip():
         r.err(w, "sudoku 缺少 key（内核启动会硬失败）")
     is_v2 = bool(d.get("users")) if listener else bool(d.get("server-key"))
+    # udp 语义: v1 UDP 走 TCP 会话 (UoT), listener 无 udp 字段、服务端
+    # 不开 UDP 套接字属正常; v2 udp-mode:on/force 才开原生 UDP。
+    # 客户端漏写 udp:true 才会真丢 UDP (2026-12-30 RN 实测 v1 UDP 通)。
+    if not listener and not d.get("udp"):
+        r.warn(w, "sudoku 客户端未写 udp: true —— UDP 转发不会提供"
+                  + ("（v2 原生 UDP）" if is_v2 else "（v1 为 UDP over TCP，服务端无 UDP 监听属正常）"))
+    if listener and is_v2 and str(d.get("udp-mode") or "on") == "off":
+        r.warn(w, "sudoku v2 udp-mode: off —— UDP 走 TCP 会话，服务端不开 UDP 监听")
     if is_v2:
         for bad in ("aead-method", "padding-min", "padding-max", "custom-table",
                     "custom-tables", "enable-pure-downlink", "handshake-timeout",

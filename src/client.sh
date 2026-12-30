@@ -76,9 +76,8 @@ unset M_NO_SRV_DIRS
 # env.sh 里没有, 但 save_settings / gen_config 要读。
 : "${PORT_MIXED:=7890}"
 : "${PORT_CTRL:=9090}"
-# 监听地址默认 **0.0.0.0 (局域网可达)**, 不是 127.0.0.1。
-#
-# 面板是给局域网内其他机器访问的 —— 绑回环等于只有本机能打开。
+# 监听地址默认 **127.0.0.1 (仅本机)**。公网机器上 7890/9090 绑 0.0.0.0
+# 等于开放代理+控制口给全网 (清装实测卡点), 局域网共享须用户显式改。
 #
 # SB 的默认值本来就是局域网 (install.sh: BIND_LAN="${BIND_LAN:-0.0.0.0}",
 # CLASH_LISTEN="${CLASH_LISTEN:-0.0.0.0}") —— 所以这不是"Mihomo 内核不同所以必须
@@ -86,7 +85,10 @@ unset M_NO_SRV_DIRS
 #
 # 存 0.0.0.0 而不是具体那个 LAN IP, 是刻意的: DHCP 换地址后具体 IP 会绑不上,
 # 内核直接起不来; 0.0.0.0 不受影响。**显示时**再解析成真实 LAN IP (见 host_addr)。
-: "${BIND_ADDR:=0.0.0.0}"
+: "${BIND_ADDR:=127.0.0.1}"
+# 控制口独立绑回环: 即使代理口为局域网共享改成 0.0.0.0, 控制面板也不跟着暴露。
+# 只有显式设置 CTRL_BIND_ADDR 才改 (公网机器上绑 0.0.0.0 = 任何人可试密钥改配置)。
+: "${CTRL_BIND_ADDR:=127.0.0.1}"
 : "${HEALTH_URL:=http://www.gstatic.com/generate_204}"
 
 # ---------- 监听地址 / 显示地址 ----------
@@ -477,10 +479,11 @@ except Exception: print("")' 2>/dev/null)
 
     python3 - "$CLI_CONF/config.yaml" "$spec" "$PORT_MIXED" "$PORT_CTRL" \
              "$BIND_ADDR" "$CLI_CONF/ui" "$secret" "${GEO_AUTO_UPDATE:-0}" \
-             "$CLI_SUBS" <<'PYGEN'
+             "$CLI_SUBS" "$CTRL_BIND_ADDR" <<'PYGEN'
 import sys, os, yaml
 
 out, spec, p_mixed, p_ctrl, bind, ui, secret, AUTO_GEO_UPDATE, SUBS_FILE = sys.argv[1:10]
+ctrl_bind = sys.argv[10] if len(sys.argv) > 10 and sys.argv[10] else "127.0.0.1"
 
 SEP = "\x1f"
 providers, names = {}, []
@@ -597,11 +600,11 @@ rules = ["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
 if geosite_ok:
     rules += ["GEOSITE,private,DIRECT", "GEOSITE,cn,DIRECT"]
 else:
-    print("[WARN] 缺少 geosite 数据, 已跳过 GEOSITE 规则", file=sys.stderr)
+    print("[INFO] 未找到 geosite 数据: 已跳过 GEOSITE 规则并用 +.cn 域名后缀兜底, 不影响启动与出网; 不会自动下载 (geo 自动更新默认关, 可在设置里开)。", file=sys.stderr)
 if geoip_ok:
     rules += ["GEOIP,private,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve"]
 else:
-    print("[WARN] 缺少 geoip 数据, 已跳过 GEOIP 规则", file=sys.stderr)
+    print("[INFO] 未找到 geoip 数据: 已跳过 GEOIP 规则, 国内 IP 直连判定改由域名规则承担, 不影响启动与出网; 不会自动下载。", file=sys.stderr)
 rules.append("MATCH,PROXY")
 
 # DNS 策略也必须按"手上有没有 geosite"来定 —— 这里原先写死了
@@ -643,7 +646,7 @@ cfg = {
     "unified-delay": True,
     "tcp-concurrent": True,
     "find-process-mode": "strict",
-    "external-controller": hp(bind, p_ctrl),
+    "external-controller": hp(ctrl_bind, p_ctrl),
     "secret": secret,
     "external-ui": "ui",
     "profile": {"store-selected": True, "store-fake-ip": True},
@@ -1497,7 +1500,8 @@ else:
 PYEFF
 }
 
-api() { curl -s -m 8 -H "Authorization: Bearer $(cat "$CLI_ROOT/.secret" 2>/dev/null)" "http://$BIND_ADDR:$PORT_CTRL$1"; }
+ctrl_host_addr() { case "${CTRL_BIND_ADDR:-127.0.0.1}" in ""|0.0.0.0|"::"|"*") printf '127.0.0.1' ;; *) printf '%s' "$CTRL_BIND_ADDR" ;; esac; }
+api() { curl -s -m 8 -H "Authorization: Bearer $(cat "$CLI_ROOT/.secret" 2>/dev/null)" "http://$(ctrl_host_addr):$PORT_CTRL$1"; }
 
 node_test() {
     print_title "节点测速"
@@ -1506,7 +1510,7 @@ node_test() {
     # /providers/proxies、/group/<组>/delay 三个接口)。
     api /proxies > /tmp/proxies.json 2>/dev/null
     [[ -s /tmp/proxies.json ]] || { print_error "无法连接控制 API"; return 1; }
-    python3 - "$CLI_ROOT/.secret" "$BIND_ADDR" "$PORT_CTRL" <<'PYTEST'
+    python3 - "$CLI_ROOT/.secret" "$(ctrl_host_addr)" "$PORT_CTRL" <<'PYTEST'
 import json, sys, urllib.request, urllib.parse
 secret = open(sys.argv[1]).read().strip()
 base = f"http://{sys.argv[2]}:{sys.argv[3]}"
@@ -2065,11 +2069,12 @@ ask_port() {
 }
 
 save_settings() {
-    python3 - "$CLI_SETTINGS" "$PORT_MIXED" "$PORT_CTRL" "$BIND_ADDR" "${GEO_AUTO_UPDATE:-0}" <<'PYSAVE'
+    python3 - "$CLI_SETTINGS" "$PORT_MIXED" "$PORT_CTRL" "$BIND_ADDR" "${GEO_AUTO_UPDATE:-0}" "$CTRL_BIND_ADDR" <<'PYSAVE'
 import os, sys, tempfile
 path, mixed, ctrl, bind, geo = sys.argv[1:6]
 vals = {"PORT_MIXED": mixed, "PORT_CTRL": ctrl, "BIND_ADDR": bind,
-        "GEO_AUTO_UPDATE": geo}
+        "GEO_AUTO_UPDATE": geo,
+        "CTRL_BIND_ADDR": sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "127.0.0.1"}
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".set.")
 os.close(fd)
 with open(tmp, "w", encoding="utf-8") as fh:
@@ -2123,8 +2128,9 @@ _show_bind_hint() {
 set_bind() {
     print_title "监听地址"
     printf "  当前: %s  →  %s\n\n" "$BIND_ADDR" "$(_show_bind_hint)" >&2
-    printf "  ${YELLOW}0.0.0.0${RESET}    = 局域网其他设备也能用 (默认)\n" >&2
-    printf "  ${YELLOW}127.0.0.1${RESET}  = 只有本机能用 (更安全)\n" >&2
+    printf "  ${YELLOW}0.0.0.0${RESET}    = 局域网其他设备也能用; 公网机器慎用, 等于开放代理给全网\n" >&2
+    printf "  控制面板始终绑回环 (CTRL_BIND_ADDR), 不随代理口暴露\n" >&2
+    printf "  ${YELLOW}127.0.0.1${RESET}  = 只有本机能用 (默认, 更安全)\n" >&2
     printf "  也可以直接填本机某个 IP, 例如 192.0.2.10 —— 那样只在该网卡上监听\n\n" >&2
     printf "  ${DIM}控制面板在非回环地址上监听时, 密钥是必需的 (已自动生成)${RESET}\n" >&2
     printf "  新地址 [回车取消]: " >&2

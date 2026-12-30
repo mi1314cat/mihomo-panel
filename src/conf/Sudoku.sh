@@ -114,6 +114,9 @@ p = {
     "type": "sudoku",
     "server": os.environ.get("SUDOKU_SERVER", ""),
     "port": l.get("port"),
+    # v1 UDP 走 TCP 会话 (UoT), 服务端无 UDP 监听属正常;
+    # 客户端不写 udp:true 就不提供 UDP 转发 (曾漏写, 2026-12-30 修)。
+    "udp": True,
     "key": os.environ.get("SUDOKU_CLIENT_KEY", ""),
 }
 for k in ("aead-method", "padding-min", "padding-max", "table-type",

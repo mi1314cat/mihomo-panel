@@ -215,7 +215,18 @@ def live_node_names(frag_dir: str) -> set[str] | None:
     .managed.json 由 merge.py 维护, 是「哪些节点还活着」的唯一真源: 节点被
     删掉时它的名字会从这份名单里消失, 而 out/ 里的客户端产物**不会**跟着删。
     """
-    p = os.path.join(frag_dir, ".managed.json")
+    # 调用方有两套传法: --conf-dir=<conf> (share.sh) 与
+    # --conf-dir=<conf>/config.d (mihomo_cli/server.sh); main() 又统一
+    # 拼一层 config.d, 后者到这里变成 <conf>/config.d/config.d。
+    # 三种落点都认, 否则名单读不到 -> 陈旧产物过滤静默失效
+    # (2026-12-30 实测; 回同步本地复验时发现 RN 首修只认前两种、
+    # 对 cli/server.sh 传法仍失效, 此处补上父目录落点)。
+    cands = [os.path.join(frag_dir, ".managed.json"),
+             os.path.join(frag_dir, "config.d", ".managed.json")]
+    if os.path.basename(os.path.normpath(frag_dir)) == "config.d":
+        cands.append(os.path.join(os.path.dirname(
+            os.path.normpath(frag_dir)), ".managed.json"))
+    p = next((c for c in cands if os.path.exists(c)), cands[0])
     try:
         with open(p, "r", encoding="utf-8") as fh:
             names = json.load(fh)
@@ -331,6 +342,18 @@ def main() -> int:
                 proxies.append(x)
     else:
         proxies = buckets.get(args.tag, [])
+        if not proxies:
+            # tag 兼容三式: 协议前缀 (reality/trojan/vless -> 该桶全部变体)、
+            # 变体名 (vless-ws/snell-v6 -> <mproto>_<变体>)、精确桶名 (上)。
+            # 产物文件是 <mproto>_<变体>_client-NN, 桶名即两者拼接;
+            # 只认精确桶名时 --tag reality 必然报"没有节点" (实测)。
+            proxies, seen = [], set()
+            for proto in sorted(buckets):
+                variant = proto.split("_", 1)[1] if "_" in proto else proto
+                if proto.startswith(args.tag + "_") or variant == args.tag:
+                    for x in buckets[proto]:
+                        if x.get("name") not in seen:
+                            seen.add(x.get("name")); proxies.append(x)
         if not proxies:
             print(f"[ERR] 没有 tag=`{args.tag}` 的节点", file=sys.stderr)
             return 1
