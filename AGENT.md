@@ -30,3 +30,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/mihomo-panel/main/
 
 - 改网络/透明代理前武装回滚、保 SSH 直连旁路；不动无关服务。
 - 仓库不含密钥、真实证书私钥、服务器信息；默认值可改不写死。
+
+## WARP 接入（warp-core）
+
+只调用 warp-core CLI/JSON 契约，不重写 WARP 逻辑。每内核独立
+`warp-core-home`（`$SRV_ROOT/warp-core-home`，独立账号禁共享）。
+红线：只影响出站；入站含 IPv6 双栈监听（listener `listen: "::"`）
+绝不阻拦，不改默认路由/SSH。优先级 落地 > 域名 WARP > 节点标记 >
+直连；fail-open 默认开（原生 fallback 健康优先组），落地故障切 WARP
+默认开，出站强制 IPv4-only（IPv6 目标护栏 REJECT，不暴露服务器 IPv6）。
+
+```bash
+mihomo_cli.py --json warp status|ensure|menu
+mihomo_cli.py --json warp mark <节点> on|off
+mihomo_cli.py --json warp domain add|remove|list [域名]
+mihomo_cli.py --json warp landing <节点> <落地出站|off>
+mihomo_cli.py --json warp fail-open|landing-failover|auto-install on|off
+mihomo_cli.py --json warp cleanup|uninstall-check
+```
+
+安装顺序：没装 warp-core 建节点正常走原出口、status 明确提示未安装；
+启用标记/域名时 ensure 自动一键安装+注册（auto-install 可关，关时明确
+报错不假成功）；先内核后 WARP 已有节点不重建补规则重载，先 WARP 后
+内核检测到直接可用；卸载前 uninstall-check，有引用先 cleanup 回直连；
+升级保留凭据。状态 `conf/warp.json`（600），删节点自动摘标记。
+服务端主菜单 21) WARP 管理。

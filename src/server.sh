@@ -1591,6 +1591,7 @@ main_menu() {
         ui_sec "其他"
         ui_menu 19 "卸载服务端"
         ui_menu 20 "切换到客户端面板 (装/进另一端)"
+        ui_menu 21 "WARP 管理 (标记/域名/落地/fail-open)"
         ui_menu  0 "退出"
         echo >&2
         ui_rule
@@ -1626,6 +1627,7 @@ main_menu() {
             18) sys_info ;;
             19) uninstall_service ;;
             20) switch_side "$SRV_ROOT" server ;;
+            21) SRV_ROOT="$SRV_ROOT" SRV_BIN="$SRV_BIN" SRV_SERVICE="$SRV_SERVICE" python3 "$HERE/mihomo_cli.py" warp menu ;;
             0|q|Q) exit 0 ;;
             *)  ui_invalid "$c" ;;
         esac
