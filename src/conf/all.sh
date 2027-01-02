@@ -36,6 +36,7 @@
 #   ALL_XHTTP_SPLIT=1          追加一个 "XHTTP 上下行分离" 节点 (双 listener)
 # =============================================================
 set -uo pipefail
+umask 077  # 新生成节点配置默认 600 (加固防呆)
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 source "$SELF_DIR/../lib/env.sh" 2>/dev/null || {
@@ -382,6 +383,18 @@ next_port() {
     #   用 bash 的字符串匹配判断 —— 只 fork 一次 tr。
     local used=""
     [[ -f "$USED_PORTS_FILE" ]] && used=" $(tr '\n' ' ' < "$USED_PORTS_FILE" 2>/dev/null) "
+    # 端口打散 (默认): 区间内随机取未用端口, 不连续排开成面板指纹。
+    # ALL_PORT_SEQUENTIAL=1 恢复顺延; 随机多次撞已用则落回顺延扫描。
+    if [[ "${ALL_PORT_SEQUENTIAL:-0}" != "1" ]] && (( PORT_RANGE_END > PORT_RANGE_START )); then
+        local span=$(( PORT_RANGE_END - PORT_RANGE_START + 1 )) try rp
+        for try in $(seq 1 200); do
+            rp=$(( PORT_RANGE_START + RANDOM % span ))
+            [[ "$used" == *" $rp "* ]] && continue
+            echo "$rp" >> "$USED_PORTS_FILE"
+            printf '%s' "$rp"
+            return 0
+        done
+    fi
     while (( PORT_CURSOR <= PORT_RANGE_END )); do
         p=$PORT_CURSOR
         PORT_CURSOR=$(( p + 1 ))
@@ -631,9 +644,23 @@ check_only_tokens() {
     fi
 }
 
+# 默认只开推荐集 (REALITY/Trojan-TLS/HY2/Naive), 其余可选:
+#   --only <ids> 点名 / ALL_FULL=1 全协议 / 各 ALL_* 显式开关照旧生效。
+# 存量节点不强改 (本函数只决定本次生成哪些)。
+ALL_RECOMMENDED="reality trojan-tls hysteria2 naive"
 want() {  # 是否选中该协议
-    [[ -z "$ONLY" ]] && return 0
-    [[ ",$ONLY," == *",$1,"* ]]
+    if [[ -n "$ONLY" ]]; then [[ ",$ONLY," == *",$1,"* ]]; return; fi
+    [[ "${ALL_FULL:-0}" == "1" ]] && return 0
+    [[ " $ALL_RECOMMENDED " == *" $1 "* ]] && return 0
+    case "$1" in
+        vmess-mkcp|vmess-mekya)        [[ "${ALL_MKCP:-0}" == "1" ]] ;;
+        vmess-*|cdn-m-*)               [[ "${ALL_VMESS:-0}" == "1" ]] ;;
+        xhttp-split)                   [[ "${ALL_XHTTP_SPLIT:-0}" == "1" ]] ;;
+        cdn-v-grpc|cdn-t-grpc)         [[ "${ALL_CDN_GRPC:-0}" == "1" ]] ;;
+        ss-2022-multi|hysteria2-ports) [[ "${ALL_EXTRA:-0}" == "1" ]] ;;
+        ss)                            [[ "${ALL_PLAIN:-0}" == "1" ]] ;;
+        *) return 1 ;;
+    esac
 }
 
 # gen <proto> <标签> <需要reality> <需要tls> [管理协议]

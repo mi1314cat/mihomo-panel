@@ -45,6 +45,7 @@ fi
 : "${CLI_SERVICE:=mihomo-client}"
 : "${CLI_UI:=$CLI_ROOT/ui}"
 : "${CLI_SUBS:=$CLI_ROOT/subscriptions.json}"
+: "${CLI_ROUTING:=$CLI_ROOT/routing.json}"
 # 共享库目录 —— 用变量固定下来, 不要在函数里每次从 BASH_SOURCE 推导,
 # 否则脚本被复制/截断到别处时就找不到 validate.py 了。
 CLI_LIB="${CLI_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib}"
@@ -336,10 +337,10 @@ node_tag_from_name() {
     printf '%s' "${_clean:0:6}"
 }
 
-subs_put() {   # upsert
-    python3 - "$CLI_SUBS" "$1" <<'PY'
+subs_put() {   # upsert; 记录 JSON 走 stdin, 不进 argv (含订阅 token, ps 可见)
+    python3 -c '
 import json, os, sys, tempfile
-path, rec = sys.argv[1], json.loads(sys.argv[2])
+path, rec = sys.argv[1], json.loads(sys.stdin.read())
 d = {"subscriptions": []}
 try:
     d = json.load(open(path))
@@ -348,6 +349,8 @@ except Exception:
 lst = d.setdefault("subscriptions", [])
 for i, s in enumerate(lst):
     if s.get("prefix") == rec["prefix"]:
+        if "strategy" not in rec and s.get("strategy"):
+            rec["strategy"] = s["strategy"]
         lst[i] = rec; break
 else:
     lst.append(rec)
@@ -355,7 +358,7 @@ fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".subs.")
 os.close(fd)
 json.dump(d, open(tmp, "w"), indent=1, ensure_ascii=False)
 os.replace(tmp, path)
-PY
+' "$CLI_SUBS"
 }
 
 subs_del() {
@@ -371,7 +374,163 @@ os.replace(tmp, path)
 PY
 }
 
+
+# ---- 组策略 / 分流状态 (M-RULES-001) ----
+subs_set_strategy() {
+    python3 - "$CLI_SUBS" "$1" "$2" <<'PYSS'
+import json, os, sys, tempfile
+path, pre, strat = sys.argv[1:4]
+if strat not in ("select", "auto", "roundrobin"):
+    sys.exit(2)
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception:
+    d = {"subscriptions": []}
+hit = False
+for rec in d.get("subscriptions", []):
+    if rec.get("prefix") == pre:
+        rec["strategy"] = strat; hit = True; break
+if not hit:
+    d.setdefault("subscriptions", []).append(
+        {"prefix": pre, "url": "", "kind": "local", "name": pre, "strategy": strat})
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".subs.")
+os.close(fd)
+json.dump(d, open(tmp, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+os.replace(tmp, path)
+PYSS
+}
+
+routing_get() {
+    [[ -f "$CLI_ROUTING" ]] && cat "$CLI_ROUTING" || printf ''
+}
+
+routing_set() {
+    python3 - "$CLI_ROUTING" "$1" "$2" <<'PYRS'
+import json, os, sys, tempfile
+path, key, val = sys.argv[1:4]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("not dict")
+except FileNotFoundError:
+    d = {}
+except Exception:
+    # 损坏不静默覆盖: 备份原文件并报错, 保住 custom
+    import shutil, time
+    bak = path + ".corrupt." + time.strftime("%Y%m%d%H%M%S")
+    try: shutil.copy2(path, bak)
+    except Exception: pass
+    print("routing.json 已损坏, 原文件备份到 " + bak, file=sys.stderr)
+    sys.exit(3)
+if key == "ads":
+    d[key] = (val == "true")
+else:
+    d[key] = val
+d.setdefault("ads", True); d.setdefault("custom", [])
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".routing.")
+os.close(fd)
+json.dump(d, open(tmp, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+os.replace(tmp, path)
+os.chmod(path, 0o600)
+PYRS
+}
+
+_group_rows() {
+    local f n c rec label strat
+    for f in $(node_files); do
+        n=$(basename "$f" .yaml); c=$(m_provider_count "$f"); rec=$(subs_get "$n")
+        label=$(printf '%s' "$rec" | python3 -c '
+import json,sys
+try: print(json.load(sys.stdin).get("name","") or "")
+except Exception: print("")' 2>/dev/null)
+        strat=$(printf '%s' "$rec" | python3 -c '
+import json,sys
+try: print(json.load(sys.stdin).get("strategy","select") or "select")
+except Exception: print("select")' 2>/dev/null)
+        case "$strat" in select|auto|roundrobin) ;; *) strat="select" ;; esac
+        printf '%s\x1f%s\x1f%s\x1f%s\n' "$n" "${label:-$n}" "${c:-0}" "${strat:-select}"
+    done
+}
+
 svc_active() { systemctl is-active --quiet "$CLI_SERVICE" 2>/dev/null; }
+
+# 状态快照/恢复: 删除/改策略/改分流/粘贴先快照, apply 失败全量恢复 (#3)
+SNAP_DIR=""
+_state_snapshot() {
+    SNAP_DIR=$(mktemp -d) || return 1
+    mkdir -p "$SNAP_DIR/providers" "$SNAP_DIR/nodes"
+    cp -a "$CLI_PROVIDERS"/. "$SNAP_DIR/providers/" 2>/dev/null
+    cp -a "$CLI_NODES"/. "$SNAP_DIR/nodes/" 2>/dev/null
+    [[ -f "$CLI_SUBS" ]] && cp -a "$CLI_SUBS" "$SNAP_DIR/subs.json"
+    [[ -f "$CLI_ROUTING" ]] && cp -a "$CLI_ROUTING" "$SNAP_DIR/routing.json"
+    return 0
+}
+_state_restore() {
+    [[ -n "$SNAP_DIR" && -d "$SNAP_DIR" ]] || return 0
+    rm -rf "$CLI_PROVIDERS" "$CLI_NODES"
+    mkdir -p "$CLI_PROVIDERS" "$CLI_NODES"
+    cp -a "$SNAP_DIR/providers"/. "$CLI_PROVIDERS/" 2>/dev/null
+    cp -a "$SNAP_DIR/nodes"/. "$CLI_NODES/" 2>/dev/null
+    if [[ -f "$SNAP_DIR/subs.json" ]]; then cp -a "$SNAP_DIR/subs.json" "$CLI_SUBS";
+    else rm -f "$CLI_SUBS"; fi
+    if [[ -f "$SNAP_DIR/routing.json" ]]; then cp -a "$SNAP_DIR/routing.json" "$CLI_ROUTING";
+    else rm -f "$CLI_ROUTING"; fi
+    rm -rf "$SNAP_DIR"; SNAP_DIR=""
+    print_warn "已恢复到改动前状态"
+}
+_state_discard() { [[ -n "$SNAP_DIR" ]] && rm -rf "$SNAP_DIR"; SNAP_DIR=""; }
+# apply 成功才报成功; 失败恢复快照
+_apply_or_restore() {   # $1=成功提示(可空)
+    if apply_change; then
+        _state_discard
+        [[ -n "${1:-}" ]] && print_ok "$1"
+        return 0
+    fi
+    _state_restore
+    return 1
+}
+
+# 域名校验+规范化: 去 scheme/path/*. /尾点, 小写, 标签正则 (#4 #28)
+_norm_domain() {
+    python3 -c '
+import re, sys
+d = sys.argv[1].strip().lower()
+d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+d = d.split("/")[0].split(":")[0]
+if d.startswith("*."): d = d[2:]
+d = d.strip(".")
+if re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", d):
+    print(d)
+' "$1"
+}
+
+# routing 引用随删除/改名同步 (#14): routing 存 prefix, 兼容旧 label 值
+_routing_sync() {   # $1=old(prefix或label) $2=new(prefix, 空=清除引用)
+    [[ -f "$CLI_ROUTING" ]] || return 0
+    python3 - "$CLI_ROUTING" "$1" "$2" <<'PYRSY'
+import json, os, sys, tempfile
+path, old, new = sys.argv[1:4]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+changed = False
+for k in ("default_group", "ai_group"):
+    if d.get(k) == old:
+        if new: d[k] = new
+        else: d.pop(k, None)
+        changed = True
+for e in d.get("custom") or []:
+    if isinstance(e, dict) and e.get("policy") == old:
+        e["policy"] = new or "PROXY"; changed = True
+if changed:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".routing.")
+    os.close(fd)
+    json.dump(d, open(tmp, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    os.replace(tmp, path); os.chmod(path, 0o600)
+    print("分流引用已同步", file=sys.stderr)
+PYRSY
+}
 
 cfg_check() {
     [[ -x "$CLI_BIN" ]] || { print_error "内核未安装"; return 1; }
@@ -406,6 +565,78 @@ _cfg_rollback() {   # <备份文件> <是否有备份: 0/1>
     return 0
 }
 
+# ---- 运行时安全回退 (M-RULES-001 切片N) ----
+# -t 过不等于起得来: 坏节点/provider 加载失败是运行时才爆的。
+# restart 后必须健康检查, 不健康自动回滚旧 config + 重启旧服务。
+CLI_LAST_GOOD="${CLI_LAST_GOOD:-$CLI_CONF/config.last-good.yaml}"
+
+_save_last_good() {
+    [[ -f "$CLI_CONF/config.yaml" ]] || return 0
+    local t; t=$(mktemp "$CLI_CONF/.last-good.XXXXXX") || return 0
+    if cp -f "$CLI_CONF/config.yaml" "$t" 2>/dev/null; then
+        chmod 600 "$t"; mv -f "$t" "$CLI_LAST_GOOD"; chmod 600 "$CLI_LAST_GOOD"
+    else
+        rm -f "$t"
+    fi
+}
+
+# 健康检查: is-active + external-controller /version (secret 只读文件, 不进 argv)
+# 重试约 5 秒 (HEALTH_RETRIES/HEALTH_INTERVAL 可调, 测试打桩用)
+svc_health_check() {
+    local tries="${HEALTH_RETRIES:-10}" intv="${HEALTH_INTERVAL:-0.5}" i
+    for ((i=0; i<tries; i++)); do
+        if svc_active && python3 - "$CLI_ROOT/.secret" "$(ctrl_host_addr)" "$PORT_CTRL" <<'PYHEALTH' 2>/dev/null
+import sys, urllib.request
+try:
+    secret = open(sys.argv[1], encoding="utf-8").read().strip()
+except Exception:
+    secret = ""
+req = urllib.request.Request(
+    "http://%s:%s/version" % (sys.argv[2], sys.argv[3]),
+    headers={"Authorization": "Bearer " + secret} if secret else {})
+try:
+    with urllib.request.urlopen(req, timeout=1) as r:
+        sys.exit(0 if r.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PYHEALTH
+        then
+            return 0
+        fi
+        sleep "$intv"
+    done
+    return 1
+}
+
+# 面板启动自检: 服务没起 + 当前配置 -t 失败 + 有 last-good -> 一键恢复
+_startup_selfcheck() {
+    svc_active && return 0
+    [[ -f "$CLI_CONF/config.yaml" && -f "$CLI_LAST_GOOD" ]] || return 0
+    cmp -s "$CLI_CONF/config.yaml" "$CLI_LAST_GOOD" && return 0
+    [[ -x "$CLI_BIN" ]] || return 0
+    "$CLI_BIN" -t -d "$CLI_CONF" >/dev/null 2>&1 && return 0
+    print_warn "检测到服务未运行且当前配置校验失败 (可能上次加了坏节点)"
+    printf '  恢复上个可用配置? [Y/n, 回车=Y]: ' >&2
+    local a; read -r a || return 0
+    case "$(clean_input "${a:-y}")" in
+        n|N) print_info "已跳过, 可在菜单里手动处理"; return 0 ;;
+    esac
+    cp -f "$CLI_LAST_GOOD" "$CLI_CONF/config.yaml" && chmod 600 "$CLI_CONF/config.yaml"
+    if "$CLI_BIN" -t -d "$CLI_CONF" >/dev/null 2>&1; then
+        print_ok "已恢复上个可用配置 (校验通过)"
+        printf '  现在启动服务? [Y/n, 回车=Y]: ' >&2
+        read -r a || a=""
+        case "$(clean_input "${a:-y}")" in
+            n|N) print_info "未启动, 可在服务菜单启动" ;;
+            *) systemctl start "$CLI_SERVICE" && svc_health_check \
+                   && print_ok "服务已启动并健康" \
+                   || print_warn "启动后健康检查未通过, 请看服务日志" ;;
+        esac
+    else
+        print_error "last-good 配置也校验失败, 未做进一步改动, 请检查内核版本"
+    fi
+}
+
 # 写配置 → 严格校验 → 内核校验 → 才重启; 任一步失败则回滚
 apply_change() {
     # 只有真的存在旧配置时才建备份文件 —— 否则 mktemp 会留下一个空文件,
@@ -416,23 +647,43 @@ apply_change() {
     fi
 
     if ! gen_config; then _cfg_rollback "$bak" "$had_bak"; return 1; fi
-    if ! cfg_check_strict >/tmp/cfgstrict.log 2>&1; then
-        cat /tmp/cfgstrict.log >&2
+    local _log1 _log2; _log1=$(mktemp); _log2=$(mktemp)
+    if ! cfg_check_strict >"$_log1" 2>&1; then
+        cat "$_log1" >&2; rm -f "$_log1" "$_log2"
         print_error "严格字段校验未通过, 已回滚"
         _cfg_rollback "$bak" "$had_bak"; return 1
     fi
-    if ! "$CLI_BIN" -t -d "$CLI_CONF" >/tmp/cfgcheck.log 2>&1; then
-        tail -5 /tmp/cfgcheck.log >&2
+    if ! "$CLI_BIN" -t -d "$CLI_CONF" >"$_log2" 2>&1; then
+        tail -5 "$_log2" >&2; rm -f "$_log1" "$_log2"
         print_error "内核配置检查未通过, 已回滚"
         _cfg_rollback "$bak" "$had_bak"; return 1
     fi
 
     if svc_active; then
-        systemctl restart "$CLI_SERVICE" && print_ok "已应用并重启" || print_warn "重启失败(配置已通过校验)"
+        if systemctl restart "$CLI_SERVICE" && svc_health_check; then
+            _save_last_good
+            print_ok "已应用并重启 (健康检查通过)"
+        else
+            print_error "新配置运行时起不来 (restart/健康检查失败), 自动回滚旧配置"
+            _cfg_rollback "$bak" "$had_bak"
+            if [[ "$had_bak" -eq 1 ]]; then
+                if systemctl restart "$CLI_SERVICE" && svc_health_check; then
+                    print_ok "已回滚并恢复旧服务 (健康)"
+                else
+                    print_error "回滚后旧服务仍不健康, 请看服务日志 (journalctl -u $CLI_SERVICE)"
+                fi
+            else
+                systemctl stop "$CLI_SERVICE" 2>/dev/null
+                print_warn "此前无可用配置, 已停服务避免坏配置反复拉起"
+            fi
+            rm -f "$_log1" "$_log2"
+            return 1
+        fi
     else
+        _save_last_good
         print_ok "配置已生成并通过全部校验 (服务未运行, 启动后生效)"
     fi
-    rm -f "$bak"
+    rm -f "$bak" "$_log1" "$_log2"
 }
 
 # =============================================================
@@ -455,8 +706,7 @@ gen_config() {
     local secret_file="$CLI_ROOT/.secret"
     [[ -f "$secret_file" ]] || gen_secret > "$secret_file"
     chmod 600 "$secret_file"
-    # 注意: 传给 python 的必须是密钥**内容**, 不是文件路径
-    local secret; secret=$(cat "$secret_file")
+    # secret 只传文件路径, python 内读, 不进 argv (ps 可见)
 
     # 把 provider 列表交给 python 处理; 每个 provider 附带它的刷新方式
     local spec=""
@@ -474,26 +724,43 @@ try: print(json.load(sys.stdin).get("url",""))
 except Exception: print("")' 2>/dev/null)
         fi
         # URL 里含 : 和 /, 不能用 name:kind:url 三段切分 —— 改用 \x1f 分隔。
-        spec+="$name"$'\x1f'"$kind"$'\x1f'"$url"$'\n'
+        local strat="select"
+        if [[ -n "$rec" ]]; then
+            strat=$(printf '%s' "$rec" | python3 -c '
+import json,sys
+try: print(json.load(sys.stdin).get("strategy","select") or "select")
+except Exception: print("select")' 2>/dev/null)
+        fi
+        spec+="$name"$'\x1f'"$kind"$'\x1f'"$url"$'\x1f'"${strat:-select}"$'\x1f'"$(m_provider_count "$f")"$'\n'
     done
 
     python3 - "$CLI_CONF/config.yaml" "$spec" "$PORT_MIXED" "$PORT_CTRL" \
-             "$BIND_ADDR" "$CLI_CONF/ui" "$secret" "${GEO_AUTO_UPDATE:-0}" \
-             "$CLI_SUBS" "$CTRL_BIND_ADDR" <<'PYGEN'
+             "$BIND_ADDR" "$CLI_CONF/ui" "$secret_file" "${GEO_AUTO_UPDATE:-0}" \
+             "$CLI_SUBS" "$CTRL_BIND_ADDR" "$CLI_ROUTING" "$CLI_LIB/rules-source.yaml" <<'PYGEN'
 import sys, os, yaml
 
-out, spec, p_mixed, p_ctrl, bind, ui, secret, AUTO_GEO_UPDATE, SUBS_FILE = sys.argv[1:10]
+out, spec, p_mixed, p_ctrl, bind, ui, secret_file, AUTO_GEO_UPDATE, SUBS_FILE = sys.argv[1:10]
+secret = open(secret_file, encoding="utf-8").read().strip() if os.path.isfile(secret_file) else ""
 ctrl_bind = sys.argv[10] if len(sys.argv) > 10 and sys.argv[10] else "127.0.0.1"
+ROUTING_FILE = sys.argv[11] if len(sys.argv) > 11 else ""
+RULES_SRC = sys.argv[12] if len(sys.argv) > 12 else ""
 
 SEP = "\x1f"
-providers, names = {}, []
+providers, names, strategies = {}, [], {}
 for line in spec.splitlines():
     line = line.rstrip("\n")
     if not line.strip():
         continue
-    parts = (line.split(SEP) + ["", "", ""])[:3]
-    name, kind, url = parts[0], parts[1], parts[2]
+    parts = (line.split(SEP) + ["", "", "", "select", ""])[:5]
+    name, kind, url, strat = parts[0], parts[1], parts[2], parts[3] or "select"
     if not name:
+        continue
+    try:
+        cnt = int(parts[4])
+    except Exception:
+        cnt = -1
+    if cnt == 0:
+        print("[WARN] 组 %s 为空 (0 节点), 已跳过生成" % name, file=sys.stderr)
         continue
     names.append(name)
     if kind == "http-auto" and url:
@@ -508,6 +775,7 @@ for line in spec.splitlines():
     entry["health-check"] = {"enable": True, "url": "http://www.gstatic.com/generate_204",
                              "interval": 300, "timeout": 5000}
     providers[name] = entry
+    strategies[name] = strat if strat in ("select", "auto", "roundrobin") else "select"
 
 # ---- 策略组结构 ----
 #
@@ -540,6 +808,7 @@ def _grp_name(prefix, used):
     label = _sub_names().get(prefix, "")
     if not label:
         label = prefix
+    label = label.replace(",", "-").replace("\n", "-").strip() or prefix
     base = label
     i = 2
     while label in used:
@@ -556,7 +825,17 @@ else:
     node_groups = []
     for n in names:
         g = _grp_name(n, used)
-        node_groups.append({"name": g, "type": "select", "use": [n]})
+        st = strategies.get(n, "select")
+        if st == "auto":
+            node_groups.append({"name": g, "type": "url-test", "use": [n],
+                "url": "http://www.gstatic.com/generate_204", "interval": 300,
+                "tolerance": 50, "lazy": True})
+        elif st == "roundrobin":
+            node_groups.append({"name": g, "type": "load-balance", "use": [n],
+                "url": "http://www.gstatic.com/generate_204", "interval": 300,
+                "strategy": "consistent-hashing", "lazy": True})
+        else:
+            node_groups.append({"name": g, "type": "select", "use": [n]})
     # 顶层只放组名 (不是 use:), 于是 PROXY 里看到的是几个组而不是几十个节点
     top = [g["name"] for g in node_groups]
     groups = node_groups + [
@@ -590,22 +869,91 @@ geosite_ok = has("geosite.metadb", "GeoSite.dat")
 # 直接卡住启动。这里必须两个都存在才开。
 use_geodata = has("GeoIP.dat") and has("GeoSite.dat")
 
-# 内网直连: 不依赖任何 geo 库, 任何机器都能用
-rules = ["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-         "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-         "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-         "IP-CIDR,192.0.2.0/16,DIRECT,no-resolve",
-         "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"]
-# 有哪份库就用哪份规则 —— 只有 geoip.metadb 时照样能用 GEOIP 规则
-if geosite_ok:
-    rules += ["GEOSITE,private,DIRECT", "GEOSITE,cn,DIRECT"]
+# ---- v2 分流 (M-RULES-001): routing.json 存在才启用, 否则保持旧行为 ----
+import json as _json
+routing = None
+try:
+    if ROUTING_FILE and os.path.isfile(ROUTING_FILE):
+        routing = _json.load(open(ROUTING_FILE, encoding="utf-8"))
+except Exception:
+    routing = None
+rule_providers = {}
+group_labels = [g["name"] for g in groups] if names else ["PROXY"]
+_prefix_label = {}
+if names:
+    _used2 = set()
+    for _n in names:
+        _prefix_label[_n] = _grp_name(_n, _used2)
+def _pick(label, fallback="PROXY"):
+    if label in _prefix_label:
+        return _prefix_label[label]
+    return label if label in group_labels else fallback
+if isinstance(routing, dict):
+    cats = {}
+    try:
+        _src = yaml.safe_load(open(RULES_SRC, encoding="utf-8")) or {}
+        cats = _src.get("categories") or {}
+    except Exception:
+        cats = {}
+    _missing = [c for c in ("private", "cn", "ads", "ai")
+                if not ((cats.get(c) or {}).get("domains") or (cats.get(c) or {}).get("ip_cidr"))]
+    if _missing:
+        print("[ERROR] rules-source 缺失/不全 (%s), 拒绝启用分流, 保持旧配置" % ",".join(_missing),
+              file=sys.stderr)
+        sys.exit(2)
+    default_g = _pick(routing.get("default_group") or "PROXY")
+    ai_g = _pick(routing.get("ai_group") or default_g, default_g)
+    ads_on = routing.get("ads", True)
+    rules = []
+    def _cat_rules(cat, policy):
+        spec_c = cats.get(cat) or {}
+        doms = spec_c.get("domains") or []
+        ips = spec_c.get("ip_cidr") or []
+        if doms:
+            rule_providers[f"cat-{cat}-domain"] = {"type": "inline", "behavior": "domain",
+                "payload": ["+." + str(d) for d in doms]}
+            rules.append(f"RULE-SET,cat-{cat}-domain,{policy}")
+        if ips:
+            rule_providers[f"cat-{cat}-ipcidr"] = {"type": "inline", "behavior": "ipcidr",
+                "payload": [str(x) for x in ips]}
+            rules.append(f"RULE-SET,cat-{cat}-ipcidr,{policy},no-resolve")
+    _cat_rules("private", "DIRECT")
+    import re as _re
+    for ent in routing.get("custom") or []:
+        if isinstance(ent, dict) and ent.get("domain"):
+            dom = str(ent["domain"]).strip().lower().strip(".")
+            if not _re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", dom):
+                print("[WARN] 跳过非法手动域名: %r" % ent["domain"], file=sys.stderr)
+                continue
+            pol = ent.get("policy") or default_g
+            if pol not in ("DIRECT", "REJECT"):
+                pol = _pick(pol, default_g)
+            if "," in str(pol):
+                pol = default_g
+            rules.append(f"DOMAIN-SUFFIX,{dom},{pol}")
+    _cat_rules("cn", "DIRECT")
+    if ads_on:
+        _cat_rules("ads", "REJECT")
+    _cat_rules("ai", ai_g)
+    if geosite_ok:
+        rules.append("GEOSITE,cn,DIRECT")
+    if geoip_ok:
+        rules.append("GEOIP,CN,DIRECT,no-resolve")
+    rules.append(f"MATCH,{default_g}")
 else:
-    print("[INFO] 未找到 geosite 数据: 已跳过 GEOSITE 规则并用 +.cn 域名后缀兜底, 不影响启动与出网; 不会自动下载 (geo 自动更新默认关, 可在设置里开)。", file=sys.stderr)
-if geoip_ok:
-    rules += ["GEOIP,private,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve"]
-else:
-    print("[INFO] 未找到 geoip 数据: 已跳过 GEOIP 规则, 国内 IP 直连判定改由域名规则承担, 不影响启动与出网; 不会自动下载。", file=sys.stderr)
-rules.append("MATCH,PROXY")
+    # 内网直连: 不依赖任何 geo 库, 任何机器都能用
+    rules = ["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+             "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+             "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+             "IP-CIDR,192.0.2.0/16,DIRECT,no-resolve",
+             "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"]
+    if geosite_ok:
+        rules += ["GEOSITE,private,DIRECT", "GEOSITE,cn,DIRECT"]
+    else:
+        print("[INFO] 未找到 geosite 数据: 已跳过 GEOSITE 规则。", file=sys.stderr)
+    if geoip_ok:
+        rules += ["GEOIP,private,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve"]
+    rules.append("MATCH,PROXY")
 
 # DNS 策略也必须按"手上有没有 geosite"来定 —— 这里原先写死了
 #     geosite:cn,private / geosite:category-ads-all
@@ -625,9 +973,9 @@ rules.append("MATCH,PROXY")
 ns_policy = {}
 if geosite_ok:
     ns_policy["geosite:cn,private"] = ["https://dns.alidns.com/dns-query"]
-    # 广告在 DNS 层直接拒, 不让它离开本机。
-    # 路由层也有一份, 双层消费 (与 SB 的做法一致)。
-    ns_policy["geosite:category-ads-all"] = ["rcode://success"]
+    # 广告在 DNS 层直接拒; 与路由层开关同步, 关了两层都关
+    if not (isinstance(routing, dict) and routing.get("ads", True) is False):
+        ns_policy["geosite:category-ads-all"] = ["rcode://success"]
 else:
     ns_policy["+.cn"] = ["https://dns.alidns.com/dns-query"]
 
@@ -745,6 +1093,8 @@ cfg = {
     "proxy-groups": groups,
     "rules": rules,
 }
+if rule_providers:
+    cfg["rule-providers"] = rule_providers
 
 # geodata-mode 只在 .dat 齐全时开启; geo-auto-update 需要能访问 GitHub,
 # 默认关闭, 用户可在设置里开。
@@ -753,10 +1103,15 @@ if use_geodata:
 if AUTO_GEO_UPDATE == "1":
     cfg["geo-auto-update"] = True
     cfg["geo-update-interval"] = 24
-with open(out, "w", encoding="utf-8") as fh:
+import tempfile as _tf
+_fd, _tmp = _tf.mkstemp(dir=os.path.dirname(os.path.abspath(out)), prefix=".config.")
+os.fchmod(_fd, 0o600)
+with os.fdopen(_fd, "w", encoding="utf-8") as fh:
     fh.write("# 由 client.sh 自动生成, 请勿手工编辑\n")
     fh.write("# 节点来自 conf/providers/, 每个文件一个 provider\n\n")
     yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True, default_flow_style=False)
+os.replace(_tmp, out)
+os.chmod(out, 0o600)
 print(f"[OK] 生成 {out} ({len(names)} 个 provider)", file=sys.stderr)
 PYGEN
 }
@@ -902,6 +1257,186 @@ print(f"[OK] 已写入 {dst} ({len(d['proxies'])} 个节点"
 PYIMP
 }
 
+# ---- 粘贴节点添加 (M-RULES-001) ----
+# 读多行至空行或单独 END, paste_node 解析三形态, 按 server 归组,
+# 同名冲突选覆盖/改名/取消 (回车=改名), 包临时文件复用 _add_from_file。
+node_add_paste() {  # $1=首行(可空)
+    print_title "粘贴节点配置添加"
+    ensure_dirs; subs_file_init
+    printf '  粘贴节点配置 (单节点/列表/proxies 整段均可), 单独一行 END 结束:\n' >&2
+    local text="${1:-}" line
+    while IFS= read -r line; do
+        [[ "$line" == "END" ]] && break
+        text+=$'\n'"$line"
+    done
+    [[ -n "${text//[[:space:]]/}" ]] || { print_info "已取消"; return 0; }
+    local tmp; tmp=$(mktemp -d)
+    printf '%s\n' "$text" > "$tmp/paste.txt"; chmod 600 "$tmp/paste.txt"
+    # 解析+归组+冲突判定, 计划走 JSON 文件 (节点名含 |/逗号不錯位)
+    if ! python3 - "$tmp/paste.txt" "$CLI_PROVIDERS" "$CLI_LIB" "$tmp/plan.json" "$CLI_SUBS" <<'PYPASTE'
+import json, os, re, sys, glob
+sys.path.insert(0, sys.argv[3])
+def fail(msg):
+    json.dump({"error": msg}, open(sys.argv[4], "w", encoding="utf-8"), ensure_ascii=False)
+    sys.exit(0)
+try:
+    from paste_node import parse_pasted_nodes, assign_server_group, PasteError
+    import yaml
+    try:
+        nodes = parse_pasted_nodes(open(sys.argv[1], encoding="utf-8").read())
+    except PasteError as e:
+        fail(str(e))
+    servers = {str(n["server"]).strip() for n in nodes}
+    if len(servers) > 1:
+        fail("一次粘贴含多个服务器 (%s), 请拆开逐台粘贴" % ", ".join(sorted(servers)))
+    existing_groups, existing_names, unparsable = {}, {}, set()
+    for f in sorted(glob.glob(os.path.join(sys.argv[2], "*.yaml"))):
+        g = os.path.splitext(os.path.basename(f))[0]
+        try:
+            d = yaml.safe_load(open(f, encoding="utf-8"))
+            if not isinstance(d, dict) or not isinstance(d.get("proxies"), list):
+                raise ValueError("no proxies list")
+        except Exception:
+            unparsable.add(g); continue
+        for n in d["proxies"]:
+            if isinstance(n, dict) and n.get("name"):
+                existing_names.setdefault(str(n["name"]), []).append(g)
+                if n.get("server"):
+                    existing_groups.setdefault(g, []).append(str(n["server"]))
+    group, is_new = assign_server_group(nodes[0], existing_groups)
+    safe = re.sub(r"[^\w\-]+", "-", group, flags=re.UNICODE).strip("-") or "paste"
+    reserved = {"PROXY", "AUTO", "DIRECT", "REJECT", "GLOBAL"}
+    def taken(name):
+        return os.path.isfile(os.path.join(sys.argv[2], name + ".yaml"))
+    if safe in reserved:
+        safe = safe + "-paste"; is_new = True
+    elif is_new and taken(safe):
+        base, i = safe, 2
+        while taken(safe):
+            safe = "%s-%d" % (base, i); i += 1
+    if safe in unparsable:
+        fail("目标组 %s 现有文件不是 proxies YAML (可能是 URI 列表), 拒绝合并以免吞掉旧节点" % safe)
+    warn = ""
+    try:
+        subs = json.load(open(sys.argv[5], encoding="utf-8")).get("subscriptions") or []
+    except Exception:
+        subs = []
+    rec = next((r for r in subs if isinstance(r, dict) and r.get("prefix") == safe), None)
+    if rec and rec.get("kind") not in ("paste", "local") and rec.get("url"):
+        base, i = safe + "-paste", 2
+        cand = base
+        while taken(cand):
+            cand = "%s-%d" % (base, i); i += 1
+        warn = "同服务器已有订阅组「%s」, 粘贴节点另建组「%s」(防订阅更新覆盖)" % (safe, cand)
+        safe, is_new = cand, True
+    conflicts = [n["name"] for n in nodes if n["name"] in existing_names]
+    clean = lambda x: re.sub(r"[\x00-\x1f\x7f]", "", str(x))
+    json.dump({"nodes": nodes, "group": safe, "is_new": is_new, "warn": warn,
+               "conflicts": conflicts,
+               "existing": sorted(existing_names),
+               "display": ["%s  %s  %s:%s" % (clean(n["name"]), n["type"], clean(n["server"]), n["port"])
+                           for n in nodes]},
+              open(sys.argv[4], "w", encoding="utf-8"), ensure_ascii=False)
+except Exception as e:
+    fail("粘贴解析失败: %s" % e)
+PYPASTE
+    then
+        print_error "粘贴解析失败"; rm -rf "$tmp"; return 1
+    fi
+    local group is_new warn err
+    err=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("error",""))' "$tmp/plan.json" 2>/dev/null)
+    if [[ -n "$err" ]]; then print_error "$err"; rm -rf "$tmp"; return 1; fi
+    group=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("group",""))' "$tmp/plan.json" 2>/dev/null)
+    is_new=$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("is_new") else "0")' "$tmp/plan.json" 2>/dev/null)
+    warn=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("warn",""))' "$tmp/plan.json" 2>/dev/null)
+    if [[ -z "$group" ]]; then print_error "粘贴解析失败: 组名为空"; rm -rf "$tmp"; return 1; fi
+    python3 -c 'import json,sys
+for l in json.load(open(sys.argv[1])).get("display") or []: print("    " + l)' "$tmp/plan.json" >&2
+    [[ -n "$warn" ]] && print_warn "$warn"
+    local mode="rename"
+    if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("conflicts") else 1)' "$tmp/plan.json"; then
+        print_warn "同名节点已存在: $(python3 -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1]))["conflicts"]))' "$tmp/plan.json")"
+        printf '    1) 覆盖旧节点 (全组剔同名)\n    2) 改名加后缀 (回车)\n    3) 取消\n  请选择 [1-3, 回车=2]: ' >&2
+        local ch; read -r ch || ch=""
+        case "$(clean_input "$ch")" in
+            1) mode="overwrite" ;;
+            3) print_info "已取消"; rm -rf "$tmp"; return 0 ;;
+            *) mode="rename" ;;
+        esac
+    fi
+    _state_snapshot || { rm -rf "$tmp"; return 1; }
+    if ! python3 - "$tmp/plan.json" "$CLI_PROVIDERS" "$tmp/merged.yaml" "$mode" "$CLI_LIB" <<'PYMERGE'
+import glob, json, os, sys
+sys.path.insert(0, sys.argv[5])
+from paste_node import dedupe_name
+import yaml
+plan = json.load(open(sys.argv[1], encoding="utf-8"))
+providers, mode = sys.argv[2], sys.argv[4]
+target = os.path.join(providers, plan["group"] + ".yaml")
+old = []
+if os.path.isfile(target):
+    try:
+        d = yaml.safe_load(open(target, encoding="utf-8"))
+        if not isinstance(d, dict) or not isinstance(d.get("proxies"), list):
+            raise ValueError("no proxies")
+        old = [n for n in d["proxies"] if isinstance(n, dict)]
+    except Exception:
+        print("目标组现有文件不可解析, 拒绝合并", file=sys.stderr); sys.exit(3)
+new_names = {n["name"] for n in plan["nodes"]}
+if mode == "overwrite":
+    old = [n for n in old if n.get("name") not in new_names]
+    for f in glob.glob(os.path.join(providers, "*.yaml")):
+        if os.path.abspath(f) == os.path.abspath(target):
+            continue
+        try:
+            d = yaml.safe_load(open(f, encoding="utf-8"))
+            if not isinstance(d, dict) or not isinstance(d.get("proxies"), list):
+                continue
+        except Exception:
+            continue
+        kept = [n for n in d["proxies"]
+                if not (isinstance(n, dict) and n.get("name") in new_names)]
+        if len(kept) != len(d["proxies"]):
+            yaml.safe_dump({"proxies": kept}, open(f, "w", encoding="utf-8"),
+                           allow_unicode=True, sort_keys=False)
+            os.chmod(f, 0o600)
+names = set(plan["existing"]) | {n.get("name") for n in old}
+if mode == "overwrite":
+    names -= new_names
+merged = list(old)
+for n in plan["nodes"]:
+    n = dict(n)
+    if mode == "rename" and n["name"] in names:
+        n["name"] = dedupe_name(n["name"], names)
+    names.add(n["name"]); merged.append(n)
+yaml.safe_dump({"proxies": merged}, open(sys.argv[3], "w", encoding="utf-8"),
+               allow_unicode=True, sort_keys=False)
+PYMERGE
+    then
+        print_error "合并失败, 未改动"; _state_restore; rm -rf "$tmp"; return 1
+    fi
+    if ! _add_from_file "$tmp/merged.yaml" "$group"; then
+        _state_restore; rm -rf "$tmp"; return 1
+    fi
+    chmod 600 "$CLI_PROVIDERS/$group.yaml" 2>/dev/null
+    if ! printf 'paste\n' > "$CLI_NODES/$group.txt"; then
+        _state_restore; rm -rf "$tmp"; return 1
+    fi
+    if [[ -z "$(subs_get "$group")" ]]; then
+        if ! python3 -c '
+import json,sys,datetime
+print(json.dumps({"prefix":sys.argv[1],"url":"","kind":"paste","name":sys.argv[1],
+ "strategy":"select","imported_at":datetime.datetime.now().isoformat(timespec="seconds")},
+ ensure_ascii=False))' "$group" | subs_put; then
+            _state_restore; rm -rf "$tmp"; return 1
+        fi
+    fi
+    rm -rf "$tmp"
+    local _verb="已添加进组"; [[ "$is_new" == "1" ]] && _verb="已新建组并添加"
+    _apply_or_restore "$_verb「$group」"
+}
+
+
 node_add() {
     # $1 可选: 直接给来源 (CLI `client.sh sub <url>` 用)。
     # 不给才进入交互提问 —— 这样"总链接分发"可以在客户端非交互调用。
@@ -909,10 +1444,14 @@ node_add() {
     print_title "添加节点"
     ensure_dirs
     if [[ -z "$src" ]]; then
-        printf '\n输入分享链接或订阅地址 (http://...), 或本地文件路径:\n请输入: '
+        printf '\n输入分享链接或订阅地址 (http://...), 或本地文件路径;\n粘贴节点配置直接粘贴 (或输入 paste 后粘贴多行):\n请输入: '
         read -r src
     fi
     [[ -n "$src" ]] || { print_info "已取消"; return; }
+    case "$src" in
+        paste|PASTE) node_add_paste ""; return ;;
+        "- name:"*|"name:"*|"proxies:"*) node_add_paste "$src"; return ;;
+    esac
 
     local tmp; tmp=$(mktemp -d)
     local body="$tmp/sub.yaml"
@@ -1077,7 +1616,7 @@ PYX
         # 组名取来源标识: 分享链接的 host、本地文件名, 或按序号兜底。
         # 原来只存哈希前缀, 面板里那个组就显示成一串 45fe6c20..., 完全看不出
         # 是哪条订阅 —— 分组再漂亮, 名字是乱码也没法用。
-        subs_put "$(python3 -c '
+        python3 -c '
 import json,sys,datetime,urllib.parse,os
 prefix,url,kind=sys.argv[1],sys.argv[2],sys.argv[3]
 label=""
@@ -1089,7 +1628,7 @@ else:
 if not label or label==prefix: label="订阅-"+prefix[:6]
 print(json.dumps({"prefix":prefix,"url":url,"kind":kind,"name":label,
  "imported_at":datetime.datetime.now().isoformat(timespec="seconds")},
- ensure_ascii=False))' "$name" "$src" "$kind")"
+ ensure_ascii=False))' "$name" "$src" "$kind" | subs_put
         # 用户起的名字优先于自动名
         if [[ -n "$want" ]]; then
             subs_set_name "$name" "$want"
@@ -1257,35 +1796,67 @@ _sub_groups() {
 node_delete() {
     ensure_dirs
     print_title "删除节点 / 整组"
-    local -a gn=() gc=()
-    local line
-    while IFS='|' read -r a b; do gn+=("$a"); gc+=("$b"); done < <(_sub_groups)
+    local -a gn=() gc=() gl=()
+    local line a b c2 d
+    while IFS=$'\x1f' read -r a b c2 d; do gn+=("$a"); gl+=("$b"); gc+=("$c2"); done < <(_group_rows)
     if (( ${#gn[@]} == 0 )); then print_info "还没有任何节点组"; return 0; fi
-    print_title "选择要删除的组 (整个组一起删)"
+    print_title "选择要删除的组 (可多选: 1,3,5 或 1-3, 0 返回)"
     local i
     for (( i=0; i<${#gn[@]}; i++ )); do
         printf '    %b%2d)%b %s %b(%s 个节点)%b\n' \
-            "${CYAN:-}" "$((i+1))" "${RESET:-}" "$(_disp_pad "${gn[$i]}" 38)" \
+            "${CYAN:-}" "$((i+1))" "${RESET:-}" "$(_disp_pad "${gl[$i]}" 38)" \
             "${DIM:-}" "${gc[$i]}" "${RESET:-}" >&2
     done
-    printf '  %b%s%b\n' "${DIM:-}" "(删一个组 = 删掉它带进来的全部节点)" "${RESET:-}" >&2
-    local c; printf '  请选择 [回车取消]: ' >&2
-    read -r c || return 0
+    printf '  请选择 [0=返回, 回车取消]: ' >&2
+    local c; read -r c || return 0
     c=$(clean_input "$c")
-    [[ -n "$c" ]] || { print_info "已取消"; return 0; }
-    [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#gn[@]} )) \
-        || { print_error "请输入 1-${#gn[@]} 之间的编号"; return 1; }
-    local n="${gn[$((c-1))]}"
-    # 二次确认: 这是**不可撤销**的整组删除, 而且会连带删掉订阅登记,
-    # 下次更新订阅得重新填一遍 URL。
-    printf '  确认删除 %b%s%b 及它的 %s 个节点? 输入 yes 确认: ' \
-        "${YELLOW:-}" "$n" "${RESET:-}" "${gc[$((c-1))]}" >&2
+    [[ -n "$c" && "$c" != "0" ]] || { print_info "已取消"; return 0; }
+    # 解析多选 1,3,5 / 1-3 / 混合
+    local -a sel=()
+    local part lo hi j
+    local IFS=','
+    for part in $c; do
+        part=$(clean_input "$part")
+        if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[2]}))
+            (( lo <= hi )) || { print_error "范围不对: $part"; return 1; }
+            (( hi - lo < ${#gn[@]} )) || { print_error "范围过大: $part"; return 1; }
+            for (( j=lo; j<=hi; j++ )); do sel+=("$j"); done
+        elif [[ "$part" =~ ^[0-9]+$ ]]; then
+            sel+=("$((10#$part))")
+        else
+            print_error "看不懂的选择: $part (例: 1,3,5 或 1-3)"; return 1
+        fi
+    done
+    unset IFS
+    # 去重, 防 1,1 重复计数
+    local -a uniq=(); local seen=" "
+    for j in "${sel[@]}"; do
+        [[ "$seen" == *" $j "* ]] && continue
+        seen+="$j "; uniq+=("$j")
+    done
+    sel=("${uniq[@]}")
+    local -a names=()
+    for j in "${sel[@]}"; do
+        (( j >= 1 && j <= ${#gn[@]} )) || { print_error "编号超出范围: $j"; return 1; }
+        names+=("${gn[$((j-1))]}")
+    done
+    printf '  将删除以下 %s 个组:\n' "${#names[@]}" >&2
+    for j in "${sel[@]}"; do
+        printf '    - %s (%s 个节点)\n' "${gl[$((j-1))]}" "${gc[$((j-1))]}" >&2
+    done
+    printf '  确认删除? 只打 y (y/N, 回车=N): ' >&2
     local ok; read -r ok || return 0
-    [[ "$ok" == "yes" ]] || { print_info "已取消"; return 0; }
-    rm -f "$CLI_PROVIDERS/$n.yaml" "$CLI_NODES/$n.txt"
-    subs_del "$n"
-    print_ok "已删除整组 $n"
-    apply_change
+    [[ "$(clean_input "$ok")" =~ ^[yY]$ ]] || { print_info "已取消"; return 0; }
+    _state_snapshot || return 1
+    local done_n=0 n
+    for n in "${names[@]}"; do
+        rm -f "$CLI_PROVIDERS/$n.yaml" "$CLI_NODES/$n.txt"
+        subs_del "$n" 2>/dev/null
+        _routing_sync "$n" ""
+        done_n=$((done_n+1))
+    done
+    _apply_or_restore "共删除 $done_n 个组"
 }
 
 node_rename() {
@@ -1335,14 +1906,15 @@ node_rename() {
     #   而重命名其实已经成功了, 用户看到的是"报错 + 成功"混在一起。
     local rec; rec=$(subs_get "$old")
     if [[ -n "$rec" ]]; then
-        subs_put "$(python3 -c '
+        python3 -c '
 import json,sys,datetime
 rec=json.loads(sys.argv[1])
 rec["prefix"]=sys.argv[2]; rec["name"]=sys.argv[2]
 rec["imported_at"]=datetime.datetime.now().isoformat(timespec="seconds")
-print(json.dumps(rec,ensure_ascii=False))' "$rec" "$nn")"
+print(json.dumps(rec,ensure_ascii=False))' "$rec" "$nn" | subs_put
         subs_del "$old"
     fi
+    _routing_sync "$old" "$nn"
     # 同步节点名前缀: 旧前缀 $old- -> $nn-
     python3 - "$CLI_PROVIDERS/$nn.yaml" "$old" "$nn" <<'PYEOF'
 import sys, yaml
@@ -1370,7 +1942,7 @@ node_update() {
     # 一次性把通道解析出来, 循环里复用 (resolve 每次都要读文件)
     local _px; _px=$(dl_route_resolve sub "$(dl_mixed_port)")
     while read -r pre url; do
-        [[ -z "$pre" ]] && continue
+        [[ -z "$pre" || -z "$url" ]] && continue
         print_info "更新 $pre ...${_px:+ (经 $_px)}"
         # 先备份, 拉取成功才替换 —— 一次性链接失败时不能把现有节点弄丢
         local tmp; tmp=$(mktemp -d)
@@ -1623,9 +2195,329 @@ client_dns_menu() {
     export SRV_ROOT="$_r" SRV_CONF="$_c" SRV_SERVICE="$_s"
 }
 
+# ---- 规则分流 / 组策略 (M-RULES-001) ----
+_routing_status() {
+    python3 - "$CLI_ROUTING" "$CLI_SUBS" <<'PYST'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("分流: 未启用 (旧行为: 私有/国内直连 + 其余走 PROXY)"); raise SystemExit
+labels = {}
+try:
+    for r in json.load(open(sys.argv[2], encoding="utf-8")).get("subscriptions") or []:
+        if isinstance(r, dict):
+            labels[r.get("prefix")] = r.get("name") or r.get("prefix")
+except Exception:
+    pass
+def show(v):
+    return labels.get(v, v) if v else "PROXY"
+print("直连: 国内+局域网%s / AI→%s / 默认: %s / 手动域名 %d 条" % (
+    "+广告拦截" if d.get("ads", True) else "",
+    show(d.get("ai_group") or d.get("default_group")),
+    show(d.get("default_group")), len(d.get("custom") or [])))
+PYST
+}
+
+_pick_group() {  # $1=标题 $2=当前值; 输出选中显示名, 回车=当前, 0=取消(空)
+    local title="$1" cur="${2:-}"
+    local -a gn=() gl=() gc=() gs=()
+    local a b c d
+    while IFS=$'\x1f' read -r a b c d; do gn+=("$a"); gl+=("$b"); gc+=("$c"); gs+=("$d"); done < <(_group_rows)
+    if (( ${#gn[@]} == 0 )); then print_error "还没有节点组" >&2; return 1; fi
+    printf '  %s (当前: %s)\n' "$title" "${cur:-未设}" >&2
+    local i
+    for (( i=0; i<${#gn[@]}; i++ )); do
+        printf '    %2d) %s (%s 个节点, 策略 %s)\n' "$((i+1))" "${gl[$i]}" "${gc[$i]}" "${gs[$i]}" >&2
+    done
+    printf '  请选择 [0=返回, 回车=当前]: ' >&2
+    local ch; read -r ch || return 1
+    ch=$(clean_input "$ch")
+    if [[ -z "$ch" ]]; then
+        if [[ -z "$cur" ]]; then print_error "当前未设, 请输入编号选择 (0 返回)" >&2; return 1; fi
+        printf '%s' "$cur"; return 0
+    fi
+    [[ "$ch" == "0" ]] && return 1
+    if [[ "$ch" =~ ^[0-9]+$ ]] && (( 10#$ch >= 1 && 10#$ch <= ${#gn[@]} )); then
+        ch=$((10#$ch))
+        if [[ "${gc[$((ch-1))]}" == "0" ]]; then
+            print_error "组「${gl[$((ch-1))]}」没有节点, 不能选" >&2; return 1
+        fi
+        printf '%s' "${gn[$((ch-1))]}"; return 0
+    fi
+    print_error "请输入 1-${#gn[@]} 之间的编号" >&2; return 1
+}
+
+group_strategy_menu() {
+    print_title "服务器组策略"
+    local -a gn=() gl=() gc=() gs=()
+    local a b c d
+    while IFS=$'\x1f' read -r a b c d; do gn+=("$a"); gl+=("$b"); gc+=("$c"); gs+=("$d"); done < <(_group_rows)
+    if (( ${#gn[@]} == 0 )); then print_info "还没有节点组"; return 0; fi
+    local i
+    for (( i=0; i<${#gn[@]}; i++ )); do
+        printf '    %2d) %s (%s 个节点, 当前策略 %s)\n' "$((i+1))" "${gl[$i]}" "${gc[$i]}" "${gs[$i]}" >&2
+    done
+    printf '  选择服务器组 [0=返回]: ' >&2
+    local ch; read -r ch || return 0
+    ch=$(clean_input "$ch")
+    [[ -n "$ch" && "$ch" != "0" ]] || { print_info "已取消"; return 0; }
+    [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#gn[@]} )) \
+        || { print_error "请输入 1-${#gn[@]} 之间的编号"; return 1; }
+    local pre="${gn[$((ch-1))]}" cur="${gs[$((ch-1))]}"
+    printf '    1) 手动选节点 (select)\n    2) 优先自动 (url-test 选延迟最低)\n    3) 轮询分摊 (load-balance 一致性哈希, IP 相对稳定)\n' >&2
+    printf '  请选择策略 [1-3, 回车=当前 %s]: ' "$cur" >&2
+    local st; read -r st || return 0
+    st=$(clean_input "$st")
+    local val="$cur"
+    case "$st" in
+        "") ;;
+        1) val="select" ;; 2) val="auto" ;; 3) val="roundrobin" ;;
+        *) print_error "请输入 1-3"; return 1 ;;
+    esac
+    if [[ "$val" == "$cur" ]]; then print_info "策略未变"; return 0; fi
+    _state_snapshot || return 1
+    subs_set_strategy "$pre" "$val" || { _state_restore; print_error "保存策略失败"; return 1; }
+    _apply_or_restore "组「${gl[$((ch-1))]}」策略: $val"
+}
+
+routing_menu() {
+    ensure_dirs; subs_file_init
+    while true; do
+        print_title "规则分流"
+        printf '  %s\n\n' "$(_routing_status)" >&2
+        ui_menu 1 "默认服务器"
+        ui_menu 2 "AI 服务器"
+        ui_menu 3 "服务器组策略 (手动/优先自动/轮询)"
+        ui_menu 4 "手动切域名 (列表/添加/批量删除)"
+        ui_menu 5 "广告拦截开关"
+        ui_menu 6 "测试某域名走哪条"
+        ui_menu 7 "旧版域名绑定 (节点级)"
+        ui_menu 0 "返回"
+        printf '  请选择 [0-7]: ' >&2
+        local c; read -r c || return 0
+        c=$(clean_input "$c")
+        local cur_def cur_ai cur_ads
+        cur_def=$(python3 -c '
+import json,sys
+try: print(json.load(open(sys.argv[1])).get("default_group",""))
+except Exception: print("")' "$CLI_ROUTING" 2>/dev/null)
+        cur_ai=$(python3 -c '
+import json,sys
+try: print(json.load(open(sys.argv[1])).get("ai_group",""))
+except Exception: print("")' "$CLI_ROUTING" 2>/dev/null)
+        case "$c" in
+            1)
+                local v; v=$(_pick_group "默认服务器" "$cur_def") || continue
+                [[ -n "$v" ]] || continue
+                _state_snapshot || continue
+                if routing_set default_group "$v"; then _apply_or_restore "默认服务器已设置";
+                else _state_restore; print_error "保存失败"; fi ;;
+            2)
+                local v; v=$(_pick_group "AI 服务器" "$cur_ai") || continue
+                [[ -n "$v" ]] || continue
+                _state_snapshot || continue
+                if routing_set ai_group "$v"; then _apply_or_restore "AI 服务器已设置";
+                else _state_restore; print_error "保存失败"; fi ;;
+            3) group_strategy_menu ;;
+            4) routing_custom_menu ;;
+            5)
+                cur_ads=$(python3 -c '
+import json,sys
+try: print("1" if json.load(open(sys.argv[1])).get("ads",True) else "0")
+except Exception: print("1")' "$CLI_ROUTING" 2>/dev/null)
+                printf '  广告拦截当前: %s\n  开启广告拦截? (Y/n, 回车=Y): ' \
+                    "$([[ "$cur_ads" == "1" ]] && echo 开 || echo 关)" >&2
+                local yn; read -r yn || continue
+                yn=$(clean_input "$yn")
+                _state_snapshot || continue
+                case "$yn" in
+                    ""|[yY]) routing_set ads true && _apply_or_restore "广告拦截: 开" || _state_restore ;;
+                    [nN]) routing_set ads false && _apply_or_restore "广告拦截: 关" || _state_restore ;;
+                    *) _state_discard; print_error "只打 Y 或 N (回车=Y)" ;;
+                esac ;;
+            6)
+                printf '  输入域名: ' >&2
+                local dom; read -r dom || continue
+                dom=$(clean_input "$dom"); [[ -n "$dom" ]] || continue
+                routing_test_domain "$dom" ;;
+            7) rules_menu ;;
+            0|q|Q) return 0 ;;
+            *) ui_invalid "$c" ;;
+        esac
+        pause
+    done
+}
+
+routing_custom_menu() {
+    while true; do
+        print_title "手动切域名"
+        python3 - "$CLI_ROUTING" <<'PYCL' >&2
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    d = {}
+rows = d.get("custom") or []
+if not rows:
+    print("  (暂无手动域名)")
+for i, e in enumerate(rows, 1):
+    print("    %2d) %s -> %s" % (i, e.get("domain"), e.get("policy")))
+PYCL
+        ui_menu 1 "添加/修改域名走法"
+        ui_menu 2 "批量删除 (多选 1,3,5 / 1-3)"
+        ui_menu 0 "返回"
+        printf '  请选择 [0-2]: ' >&2
+        local c; read -r c || return 0
+        c=$(clean_input "$c")
+        case "$c" in
+            1)
+                printf '  域名 (如 example.com, 0 返回): ' >&2
+                local dom; read -r dom || continue
+                dom=$(clean_input "$dom")
+                [[ -n "$dom" && "$dom" != "0" ]] || continue
+                dom=$(_norm_domain "$dom")
+                if [[ -z "$dom" ]]; then print_error "域名格式不对 (例: example.com)"; continue; fi
+                printf '    1) 直连\n    2) 默认服务器\n    3) 选某台服务器\n    4) 拦截\n  请选择走法 [1-4, 回车=2]: ' >&2
+                local w; read -r w || continue
+                local pol=""
+                case "$(clean_input "$w")" in
+                    1) pol="DIRECT" ;;
+                    4) pol="REJECT" ;;
+                    3) pol=$(_pick_group "选择服务器" "") || continue ;;
+                    ""|2) pol=$(python3 -c '
+import json,sys
+try: print(json.load(open(sys.argv[1])).get("default_group","PROXY"))
+except Exception: print("PROXY")' "$CLI_ROUTING" 2>/dev/null) ;;
+                    *) print_error "请输入 1-4"; continue ;;
+                esac
+                [[ -n "$pol" ]] || continue
+                _state_snapshot || continue
+                if ! python3 - "$CLI_ROUTING" "$dom" "$pol" <<'PYCA'
+import json, os, sys, tempfile
+path, dom, pol = sys.argv[1:4]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("not dict")
+except FileNotFoundError:
+    d = {}
+except Exception:
+    import shutil, time
+    bak = path + ".corrupt." + time.strftime("%Y%m%d%H%M%S")
+    try: shutil.copy2(path, bak)
+    except Exception: pass
+    print("routing.json 已损坏, 备份到 " + bak, file=sys.stderr); sys.exit(3)
+rows = [e for e in d.get("custom") or [] if e.get("domain") != dom]
+rows.append({"domain": dom, "policy": pol})
+d["custom"] = rows; d.setdefault("ads", True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".routing.")
+os.close(fd)
+json.dump(d, open(tmp, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+os.replace(tmp, path); os.chmod(path, 0o600)
+PYCA
+                then _state_restore; print_error "保存失败"; continue; fi
+                _apply_or_restore "$dom 已设置" ;;
+            2)
+                printf '  选择要删的编号 (1,3,5 或 1-3, 0 返回): ' >&2
+                local sel; read -r sel || continue
+                sel=$(clean_input "$sel")
+                [[ -n "$sel" && "$sel" != "0" ]] || continue
+                printf '  确认删除所选手动域名? 只打 y (y/N, 回车=N): ' >&2
+                local ok; read -r ok || continue
+                [[ "$(clean_input "$ok")" =~ ^[yY]$ ]] || { print_info "已取消"; continue; }
+                _state_snapshot || continue
+                local _deln
+                _deln=$(python3 - "$CLI_ROUTING" "$sel" <<'PYCD'
+import json, os, sys, tempfile
+path, sel = sys.argv[1:3]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("not dict")
+except FileNotFoundError:
+    d = {}
+except Exception:
+    import shutil, time
+    bak = path + ".corrupt." + time.strftime("%Y%m%d%H%M%S")
+    try: shutil.copy2(path, bak)
+    except Exception: pass
+    print("routing.json 已损坏, 备份到 " + bak, file=sys.stderr); sys.exit(3)
+rows = d.get("custom") or []
+idx = set()
+for part in sel.split(","):
+    part = part.strip()
+    if "-" in part:
+        a, b = part.split("-", 1)
+        if not (a.isdigit() and b.isdigit()):
+            print("编号不对: " + part, file=sys.stderr); sys.exit(2)
+        a, b = int(a), int(b)
+        if a > b or b - a >= max(len(rows), 1):
+            print("范围不对: " + part, file=sys.stderr); sys.exit(2)
+        idx.update(range(a, b + 1))
+    elif part.isdigit():
+        idx.add(int(part))
+    else:
+        print("编号不对: " + part, file=sys.stderr); sys.exit(2)
+bad = [i for i in idx if i < 1 or i > len(rows)]
+if bad:
+    print("编号超出范围: %s (共 %d 条)" % (bad, len(rows)), file=sys.stderr); sys.exit(2)
+d["custom"] = [e for i, e in enumerate(rows, 1) if i not in idx]
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".routing.")
+os.close(fd)
+json.dump(d, open(tmp, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+os.replace(tmp, path); os.chmod(path, 0o600)
+print(len(rows) - len(d["custom"]))
+PYCD
+) || { _state_restore; print_error "删除失败, 未改动"; continue; }
+                _apply_or_restore "已删除 $_deln 条手动域名" ;;
+            0|q|Q) return 0 ;;
+            *) ui_invalid "$c" ;;
+        esac
+    done
+}
+
+routing_test_domain() {  # $1=域名: 按生成规则顺序静态判定 (不含 GEOSITE/GEOIP 判定)
+    local dom; dom=$(_norm_domain "$1")
+    if [[ -z "$dom" ]]; then print_error "域名格式不对"; return 1; fi
+    print_info "静态判定 (不含 GEO 分类, 国内域名可能显示兜底)"
+    python3 - "$CLI_CONF/config.yaml" "$dom" <<'PYTD'
+import sys, yaml
+try:
+    cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+except Exception as e:
+    print("读不到生成配置: %s" % e); raise SystemExit
+dom = sys.argv[2].lower()
+providers = cfg.get("rule-providers") or {}
+def hit_provider(name):
+    p = providers.get(name) or {}
+    for item in p.get("payload") or []:
+        it = str(item).lower()
+        if it.startswith("+."):
+            if dom == it[2:] or dom.endswith(it[1:]):
+                return True
+        elif dom == it:
+            return True
+    return False
+for rule in cfg.get("rules") or []:
+    parts = str(rule).split(",")
+    t = parts[0]
+    if t == "DOMAIN-SUFFIX" and (dom == parts[1] or dom.endswith("." + parts[1])):
+        print("%s -> %s (命中 %s)" % (dom, parts[2], rule)); break
+    if t == "RULE-SET" and hit_provider(parts[1]):
+        print("%s -> %s (命中 %s)" % (dom, parts[2], rule)); break
+    if t == "MATCH":
+        print("%s -> %s (兜底 MATCH)" % (dom, parts[1])); break
+else:
+    print("%s 未命中任何规则" % dom)
+PYTD
+}
+
+
 client_menu() {
     local c
     ui_banner "catmi.mihomo-core"        # 进入面板打一次, 不跟每轮重画
+    _startup_selfcheck
     while true; do
         ui_rule
         printf "  ${CYAN}${BOLD}Mihomo 客户端${RESET}\n" >&2
@@ -1634,14 +2526,14 @@ client_menu() {
         echo >&2
         ui_sec "节点"
         ui_menu 1  "初始化基础配置"
-        ui_menu 2  "添加节点 (分享链接 / 订阅 / 本地文件)"
+        ui_menu 2  "添加节点 (分享链接 / 订阅 / 本地文件 / 粘贴配置)"
         ui_menu 3  "添加简易 HTTP/SOCKS 节点 (接其它内核)"
         ui_menu 4  "查看节点"
         ui_menu 5  "更新订阅节点"
         ui_menu 6  "删除节点 / 整组"
         ui_menu 7  "重命名节点组"
         ui_menu 8  "节点测速"
-        ui_menu 9  "域名分流 (域名 -> 节点/组)"
+        ui_menu 9  "规则分流 (直连/AI/默认服务器/手动域名)"
         echo >&2
         ui_sec "服务"
         ui_menu 10 "启动 / 停止 / 重启服务"
@@ -1670,7 +2562,7 @@ client_menu() {
             6)  node_delete ;;
             7)  node_rename ;;
             8)  node_test ;;
-            9)  rules_menu ;;
+            9)  routing_menu ;;
             10) svc_menu ;;
             11) check_menu ;;
             12) lan_dispatch_menu ;;
@@ -1766,10 +2658,13 @@ _cli_uninstall_all() {
 
   注意: 本机若还有别的 mihomo 实例 (例如另一个项目), 不要删它们的目录。
 
-  确认彻底删除? 输入 DELETE 继续 (其它任何输入都取消):
 EOF
+    printf '  确认彻底删除? (y/N, 回车=N): '
     local a; read -r a
-    [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    [[ "$(clean_input "$a")" =~ ^[yY]$ ]] || { print_info "已取消, 未删除任何内容"; return; }
+    printf '  再次确认: 真的全部删掉, 不可恢复? (y/N, 回车=N): '
+    local a2; read -r a2
+    [[ "$(clean_input "$a2")" =~ ^[yY]$ ]] || { print_info "已取消, 未删除任何内容"; return; }
     # 与服务端同闸: 路径可疑就拒绝整删, 不靠调用方自觉
     if declare -F m_safe_root >/dev/null 2>&1 && ! m_safe_root "$CLI_ROOT"; then
         print_error "拒绝删除可疑路径: $CLI_ROOT"; return 1

@@ -89,11 +89,108 @@ core_ver_gt() {
 # 传 MIHOMO_SKIP_IF_PRESENT=0 强制重装 —— core_install.sh 默认见到可用内核
 # 就跳过 (对齐 SB 的 `if [[ ! -x core ]]`), 但"重装"这个菜单项要的是
 # 无条件重来。
+
+# ---- 更新安全回退 (M-RULES-001 切片N) ----
+# 内核: 备份旧 -> 新顶上 -> -t 现配置 + 重启健康检查 -> 成功保留最近一份 .bak
+# (下次更新清更旧, 防延迟故障), 失败自动换回 .bak 重启旧版。
+_core_health() {   # <root> <svc>: is-active + controller /version (能解析才查)
+    local root="$1" svc="$2" tries="${HEALTH_RETRIES:-10}" intv="${HEALTH_INTERVAL:-0.5}" i
+    for ((i=0; i<tries; i++)); do
+        if systemctl is-active --quiet "$svc" 2>/dev/null \
+           && python3 - "$root/conf/config.yaml" "$root/.secret" <<'PYCH' 2>/dev/null
+import re, sys, urllib.request
+cfg, secf = sys.argv[1], sys.argv[2]
+try:
+    text = open(cfg, encoding="utf-8").read()
+except Exception:
+    sys.exit(0)   # 无配置: 只看 is-active
+m = re.search(r"(?m)^external-controller:\s*['\"]?([^'\"\s]+)", text)
+if not m:
+    sys.exit(0)
+hostport = m.group(1)
+host, _, port = hostport.rpartition(":")
+if host in ("", "0.0.0.0", "::", "*"):
+    host = "127.0.0.1"
+try:
+    secret = open(secf, encoding="utf-8").read().strip()
+except Exception:
+    secret = ""
+    m2 = re.search(r"(?m)^secret:\s*['\"]?([^'\"\s]*)", text)
+    if m2:
+        secret = m2.group(1)
+req = urllib.request.Request("http://%s:%s/version" % (host, port),
+    headers={"Authorization": "Bearer " + secret} if secret else {})
+try:
+    with urllib.request.urlopen(req, timeout=1) as r:
+        sys.exit(0 if r.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PYCH
+        then
+            return 0
+        fi
+        sleep "$intv"
+    done
+    return 1
+}
+
+# 带回退的内核安装/更新: <root> <svc> [tag] [allow_prerelease]
+_core_run_install() {
+    local root="$1" svc="$2" tag="${3:-}" pre="${4:-}"
+    local was_active=0
+    systemctl is-active --quiet "$svc" 2>/dev/null && was_active=1
+    # 清更旧备份, 只留最近一份 .bak 位置给本次
+    rm -f "$root"/mihomo.bak.*
+    local had_bak=0
+    if [[ -f "$root/mihomo" ]]; then
+        cp -a "$root/mihomo" "$root/mihomo.bak" && had_bak=1
+    fi
+    local rc=0
+    MIHOMO_SKIP_IF_PRESENT=0 MIHOMO_FORCE_TAG="$tag" MIHOMO_ALLOW_PRERELEASE="$pre" \
+    INSTALL_DIR="$root" SERVICE_NAME="$svc" \
+        bash "$root/src/core_install.sh" || rc=$?
+    local fail=""
+    if [[ $rc -ne 0 ]]; then
+        fail="安装脚本失败 (退出码 $rc)"
+    elif [[ -f "$root/conf/config.yaml" && -x "$root/mihomo" ]] \
+         && ! "$root/mihomo" -t -d "$root/conf" >/dev/null 2>&1; then
+        fail="新内核校验现配置失败 (mihomo -t)"
+    elif [[ $was_active -eq 1 ]]; then
+        if ! systemctl restart "$svc" 2>/dev/null; then
+            fail="新内核重启服务失败"
+        elif ! _core_health "$root" "$svc"; then
+            fail="新内核重启后健康检查未通过"
+        fi
+    fi
+    if [[ -n "$fail" ]]; then
+        print_error "$fail"
+        if [[ $had_bak -eq 1 && -f "$root/mihomo.bak" ]]; then
+            cp -a "$root/mihomo.bak" "$root/mihomo" && chmod +x "$root/mihomo"
+            if [[ $was_active -eq 1 ]]; then
+                if systemctl restart "$svc" 2>/dev/null && _core_health "$root" "$svc"; then
+                    print_ok "已自动换回旧内核并恢复服务 (健康)"
+                else
+                    print_error "换回旧内核后服务仍不健康, 请看日志 (journalctl -u $svc)"
+                fi
+            else
+                print_ok "已自动换回旧内核 (服务原本未运行, 未启动)"
+            fi
+        else
+            print_warn "此前无旧内核可回退"
+        fi
+        return 1
+    fi
+    if [[ $had_bak -eq 1 ]]; then
+        print_ok "新内核已生效; 旧内核保留一份 $root/mihomo.bak (下次更新自动清, 可手动换回)"
+    else
+        print_ok "内核已安装"
+    fi
+    return 0
+}
+
 core_do_install() {
     local root="$1" svc="$2"
-    MIHOMO_SKIP_IF_PRESENT=0 \
-    INSTALL_DIR="$root" SERVICE_NAME="$svc" \
-        bash "$root/src/core_install.sh"
+    _core_run_install "$root" "$svc"
 }
 
 core_do_update() {
@@ -112,10 +209,8 @@ core_do_update() {
         local a; read -r a
         [[ "$a" =~ ^[yY]$ ]] || { print_info "已取消"; return 0; }
     fi
-    ui_tip "回滚点会保留为 mihomo.bak, 新版起不来可手动换回"
-    MIHOMO_SKIP_IF_PRESENT=0 MIHOMO_FORCE_TAG="$latest" \
-    INSTALL_DIR="$root" SERVICE_NAME="$svc" \
-        bash "$root/src/core_install.sh"
+    ui_tip "先备份旧内核, 新版检测不过自动换回; 成功保留最近一份 .bak"
+    _core_run_install "$root" "$svc" "$latest"
 }
 
 # 卸载内核但保留配置/节点/证书。
@@ -145,6 +240,23 @@ core_do_uninstall() {
 # git pull 无从谈起。直接按文件列表重新拉更符合实际。
 #
 # 先拉到临时目录, 全下成功才覆盖 —— 半途失败不能把面板打成半残。
+_core_scripts_selfcheck() {   # <root>: 入口脚本语法+可执行
+    local root="$1" e
+    for e in server.sh client.sh core_install.sh; do
+        [[ -f "$root/src/$e" ]] || continue
+        bash -n "$root/src/$e" 2>/dev/null || return 1
+        [[ -x "$root/src/$e" ]] || chmod +x "$root/src/$e" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+_core_scripts_restore() {   # <root> <bakdir>
+    local root="$1" bakdir="${2:-}"
+    [[ -n "$bakdir" && -d "$bakdir" ]] || return 0
+    rm -rf "$root/src"
+    cp -a "$bakdir" "$root/src" && print_ok "已恢复更新前脚本 ($bakdir)"
+}
+
 core_update_scripts() {
     local root="$1"
     local tmp; tmp=$(mktemp -d)
@@ -178,7 +290,7 @@ core_update_scripts() {
             "src/lib/rules_bind.sh" "src/lib/lan_dispatch.sh" "src/lib/dl_route.sh" "src/lib/simple_proxy.sh"
             "src/lib/server_extra.sh"
             "src/lib/dns.sh" "src/lib/dns_edit.py"
-            "src/lib/envtool.py" "src/lib/merge.py" "src/lib/validate.py" "src/lib/naming.py" "src/lib/naming_migrate.py"
+            "src/lib/envtool.py" "src/lib/merge.py" "src/lib/validate.py" "src/lib/harden.sh" "src/lib/paste_node.py" "src/lib/rules-source.yaml" "src/lib/naming.py" "src/lib/naming_migrate.py"
             "src/conf/Reality.sh" "src/conf/VLESS.sh" "src/conf/Trojan.sh"
             "src/conf/hysteria2.sh" "src/conf/TUIC.sh" "src/conf/AnyTLS.sh"
             "src/conf/Snell.sh" "src/conf/Mieru.sh" "src/conf/Sudoku.sh"
@@ -213,13 +325,36 @@ core_update_scripts() {
     done
     printf "\r  已拉取 $n/${#files[@]}\n" >&2
 
+    # 覆盖前对新脚本全检: 任一 bash -n 失败不覆盖 (防新脚本语法坏打挂面板)
+    for f in "${files[@]}"; do
+        case "$f" in
+            *.sh)
+                if ! bash -n "$tmp/$f" 2>/dev/null; then
+                    print_error "新脚本语法检查失败: $f, 面板未做任何修改"
+                    return 1
+                fi ;;
+        esac
+    done
+    # 覆盖前备份现有 src (带时间戳, 只留最近 3 份)
+    local _bakdir=""
+    if [[ -d "$root/src" ]]; then
+        _bakdir="$root/src.bak.$(date +%Y%m%d-%H%M%S)"
+        cp -a "$root/src" "$_bakdir" || { print_error "备份现有脚本失败, 未覆盖"; return 1; }
+        ls -dt "$root"/src.bak.* 2>/dev/null | tail -n +4 | while read -r _old; do rm -rf "$_old"; done
+    fi
     # 全部下完才覆盖 —— 避免失败时面板变成半新半旧
     for f in "${files[@]}"; do
         mkdir -p "$root/$(dirname "$f")"
-        cp -f "$tmp/$f" "$root/$f" || { print_error "覆盖失败: $f"; return 1; }
+        cp -f "$tmp/$f" "$root/$f" || { print_error "覆盖失败: $f"; _core_scripts_restore "$root" "$_bakdir"; return 1; }
     done
     chmod +x "$root"/src/*.sh "$root"/src/conf/*.sh "$root"/src/core_install.sh 2>/dev/null
-    print_ok "面板文件已更新 ($n 个)"
+    # 覆盖后自检入口脚本: 语法+可执行, 失败恢复备份
+    if ! _core_scripts_selfcheck "$root"; then
+        print_error "新脚本自检失败, 恢复备份"
+        _core_scripts_restore "$root" "$_bakdir"
+        return 1
+    fi
+    print_ok "面板文件已更新 ($n 个)${_bakdir:+, 旧版备份 $_bakdir}"
     # ⚠ 磁盘换了文件, 但 bash 在**启动时**就把脚本读进内存了 —— 当前这个面板
     #   仍然是旧代码。原先只提示"下次启动生效", 用户退出重进才看得到变化,
     #   很容易判定成"更新没用"。这里直接给出重载入口。
@@ -273,25 +408,19 @@ core_version_menu() {
                 local pick; read -r pick; pick=$(clean_input "$pick")
                 [[ -n "$pick" ]] || { print_info "已取消"; continue; }
                 [[ "$pick" == v* ]] || pick="v$pick"
-                MIHOMO_SKIP_IF_PRESENT=0 MIHOMO_FORCE_TAG="$pick" \
-                INSTALL_DIR="$root" SERVICE_NAME="${2:-mihomo}" \
-                    bash "$root/src/core_install.sh"
+                _core_run_install "$root" "${2:-mihomo}" "$pick"
                 ;;
             3)
                 local t; t=$(core_latest_tag) || { print_error "查不到最新版本"; continue; }
                 print_info "将安装 $t"
-                MIHOMO_SKIP_IF_PRESENT=0 MIHOMO_FORCE_TAG="$t" \
-                INSTALL_DIR="$root" SERVICE_NAME="${2:-mihomo}" \
-                    bash "$root/src/core_install.sh"
+                _core_run_install "$root" "${2:-mihomo}" "$t"
                 ;;
             4)
                 print_warn "pre-release 是预发布版, 可能不稳定"
                 printf "  ${CYAN}仍要继续? (y/N)${RESET}: " >&2
                 local a; read -r a
                 [[ "$a" =~ ^[yY]$ ]] || { print_info "已取消"; continue; }
-                MIHOMO_SKIP_IF_PRESENT=0 MIHOMO_ALLOW_PRERELEASE=1 \
-                INSTALL_DIR="$root" SERVICE_NAME="${2:-mihomo}" \
-                    bash "$root/src/core_install.sh"
+                _core_run_install "$root" "${2:-mihomo}" "" 1
                 ;;
             0|q|Q) return 0 ;;
             *) ui_invalid "$c" ;;

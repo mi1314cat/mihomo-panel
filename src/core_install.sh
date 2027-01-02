@@ -9,6 +9,7 @@
 #   * 保留 x86_64 的 v3 / compatible 指令集自动选择
 # =============================================================
 set -euo pipefail
+umask 077  # 新生成配置默认 600 (加固防呆)
 
 if [[ -z "${HOME:-}" ]]; then
     HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
@@ -848,13 +849,20 @@ if [[ "$_SKIP_CORE" -eq 0 ]]; then
     chmod +x "$INSTALL_DIR/mihomo"
 fi
 
-# ---------- systemd ----------
+# ---------- systemd (降权+沙箱, 预检不过回退 root, 能用第一) ----------
+# 加固库随 src/ 一起落盘; 找不到时退回旧 unit 写法, 不挡安装。
+if [[ -f "$INSTALL_DIR/src/lib/harden.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$INSTALL_DIR/src/lib/harden.sh"
+    harden_ensure_secret "$CONF" || true
+    harden_fix_perms "$INSTALL_DIR" || true
+    HARDEN_UNIT_FILE="$SERVICE_FILE" harden_install_unit "$INSTALL_DIR" "$SERVICE_NAME" || true
+else
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Mihomo Service
 After=network-online.target
 Wants=network-online.target
-# 面板批量建节点会连续重启, 默认 StartLimit(5/10s) 会把服务打进 failed
 StartLimitIntervalSec=0
 
 [Service]
@@ -864,13 +872,13 @@ WorkingDirectory=$INSTALL_DIR
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
-
 StandardOutput=append:$INSTALL_DIR/mihomo.log
 StandardError=append:$INSTALL_DIR/error-mihomo.log
 
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME" >/dev/null 2>&1

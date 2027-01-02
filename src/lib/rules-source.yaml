@@ -1,0 +1,129 @@
+# =============================================================================
+# 统一规则源示例（简化定版 v2，供 compile_rules.py 编译 Mihomo）
+# =============================================================================
+# 设计模型（陈平定版 v2）：
+#   * 一服务器一组：servers 里每台服务器生成一个 Mihomo 策略组，组名=server.name
+#     （带旗帜）。出口只指向策略组，不指向单节点；节点名在客户端侧配置。
+#   * 四种分类 private/cn/ads/ai：
+#       private -> DIRECT      cn -> DIRECT      ads -> REJECT
+#       ai      -> 某服务器组（示例指向「美国服务器组」auto）
+#     match   -> 默认服务器组（示例指向「香港服务器组」manual）
+#   * 层顺序固定：private > custom > cn > ads > ai > geo > match。
+#     order 字段写错编译器直接报错退出，避免层间顺序跑偏。
+#   * 删除 stream 分类、warp 层、landing 层、policies 段；
+#     DIRECT/REJECT 是内置策略，不生成策略组。
+#   * country code 用 geosite/geoip 引用，geo 层在 ai 之后、match 之前。
+#
+# 字段说明（顶层）：
+#   version:   规则源格式版本。
+#   order:     层顺序；只接受固定顺序，写错报错。
+#   servers:   服务器组列表。每项 {name, nodes, strategy, default_node?}。
+#              strategy: manual|auto|roundrobin。
+#                manual     -> Mihomo type=select（手动切换）
+#                auto       -> type=url-test（url=generate_204, interval=300,
+#                              tolerance=50, lazy=true，自动选延迟最低）
+#                roundrobin -> type=load-balance（strategy=consistent-hashing,
+#                              url/interval 同上，轮流/一致性哈希）
+#              default_node: 可选；manual 组把该节点排第一（初始选中）。
+#   categories: 四分类。domains=域名后缀，ip_cidr=IP 段，policy=出口策略。
+#              空 domains/ip_cidr 的分类不生成对应 provider/rule-set。
+#   custom:    自定义层——用户手动切域名，最高覆盖 ads；policy 可为
+#              DIRECT/REJECT/服务器组名。
+#   geo:       GEO 层——geosite/geoip 引用（M 侧直接用 GEOSITE/GEOIP）。
+#   match:     兜底层——生成 MATCH，必须最后，指向默认服务器组。
+# =============================================================================
+
+version: 1
+
+# 层顺序是硬约束：private > custom > cn > ads > ai > geo > match
+order:
+  - private
+  - custom
+  - cn
+  - ads
+  - ai
+  - geo
+  - match
+
+# ---------------------------------------------------------------------------
+# 一服务器一组
+# ---------------------------------------------------------------------------
+servers:
+  - name: "🇭🇰 香港服务器组"
+    nodes: ["hk-01", "hk-02"]
+    strategy: manual
+    default_node: "hk-01"       # manual 组默认选中并排第一
+  - name: "🇺🇸 美国服务器组"
+    nodes: ["us-01", "us-02", "us-03"]
+    strategy: auto              # url-test 自动选延迟最低
+
+# ---------------------------------------------------------------------------
+# 四分类：private/cn -> DIRECT，ads -> REJECT，ai -> 美国服务器组
+# ---------------------------------------------------------------------------
+categories:
+  private:
+    policy: DIRECT
+    domains:
+      - "localhost"
+      - "local"
+      - "lan"
+      - "home.arpa"
+    ip_cidr:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+      - "127.0.0.0/8"
+      - "::1/128"
+      - "fc00::/7"
+  cn:
+    policy: DIRECT
+    domains:
+      - "qq.com"
+      - "baidu.com"
+      - "bilibili.com"
+      - "taobao.com"
+      - "weibo.com"
+    ip_cidr:
+      - "1.0.1.0/24"
+      - "223.5.5.0/24"
+  ads:
+    policy: REJECT
+    domains:
+      - "doubleclick.net"
+      - "googlesyndication.com"
+      - "adservice.google.com"
+    ip_cidr: []
+  ai:
+    policy: "🇺🇸 美国服务器组"   # ai 走美国服务器组
+    domains:
+      - "openai.com"
+      - "chatgpt.com"
+      - "anthropic.com"
+      - "claude.ai"
+      - "gemini.google.com"
+    ip_cidr: []
+
+# ---------------------------------------------------------------------------
+# 自定义层：手动切域名，最高覆盖 ads（位于 cn 之后、ads 之前）
+# 下面示例把某广告域名强制直连（覆盖 ads 的 REJECT）。
+# ---------------------------------------------------------------------------
+custom:
+  - domain_suffix: ["ad-safe.example"]
+    policy: DIRECT            # 手动覆盖：本应被 ads 拦的域名改为直连
+  - domain_suffix: ["nas.corp.example"]
+    policy: "🇭🇰 香港服务器组"  # custom 也可指向服务器组
+
+# ---------------------------------------------------------------------------
+# GEO 层：在 ai 之后、match 之前。geosite cn->DIRECT、geoip CN->DIRECT。
+# ---------------------------------------------------------------------------
+geo:
+  - geosite: ["cn"]
+    policy: DIRECT
+  - geoip: ["cn"]
+    policy: DIRECT
+
+# ---------------------------------------------------------------------------
+# MATCH 兜底层（必须最后）：未命中流量走默认服务器组（香港）
+# ---------------------------------------------------------------------------
+match:
+  policy: "🇭🇰 香港服务器组"

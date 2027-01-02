@@ -9,6 +9,7 @@
 # 客户端与服务端装在不同目录, 共用一个内核安装器, 但 systemd 服务名不同。
 # =============================================================
 set -uo pipefail
+umask 077  # 新生成配置默认 600 (加固防呆)
 
 # remote-mcp/cron 等无 HOME 环境下 set -u 会直接炸 (实测 HOME: unbound variable)
 if [[ -z "${HOME:-}" ]]; then
@@ -454,7 +455,7 @@ _FALLBACK_FILES=(
     "src/lib/fw.sh" "src/lib/lan_dispatch.sh" "src/lib/merge.py"
     "src/lib/naming.py" "src/lib/naming_migrate.py"
     "src/lib/portcheck.sh" "src/lib/preset.sh" "src/lib/rules_bind.sh"
-    "src/lib/simple_proxy.sh" "src/lib/ui.sh" "src/lib/validate.py"
+    "src/lib/simple_proxy.sh" "src/lib/ui.sh" "src/lib/validate.py" "src/lib/harden.sh" "src/lib/paste_node.py" "src/lib/rules-source.yaml"
     "src/lib/webui.sh"
     "src/conf/AnyTLS.sh" "src/conf/Reality.sh" "src/conf/TUIC.sh"
     "src/conf/Trojan.sh" "src/conf/VLESS.sh" "src/conf/XRevise.sh"

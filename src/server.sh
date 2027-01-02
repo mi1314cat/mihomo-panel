@@ -11,6 +11,7 @@
 #   * 所有外部脚本依赖已本地化, 只剩证书签发仍走 acme.sh。
 # =============================================================
 set -uo pipefail
+umask 077  # 新生成配置默认 600 (加固防呆)
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 M_LIB="$HERE/lib"
@@ -32,6 +33,8 @@ source "$M_LIB/env.sh"
 # 必须在 env.sh 之后 (依赖 ui.sh 的 print_*/safe_read)。
 # shellcheck source=/dev/null
 source "$M_LIB/cert.sh"
+# 加固防呆 (权限自愈/secret/证书提醒), 只定义函数
+source "$M_LIB/harden.sh" 2>/dev/null || true
 
 # CDN 回源编排 (渲染 location / 安全写入 Nginx / 删节点时回删)
 # shellcheck source=/dev/null
@@ -47,7 +50,7 @@ source "$M_LIB/preset.sh"
 # 调用方 —— 主菜单靠它退出循环, 而不是连整个脚本一起带走。
 pause() { printf "\n${CYAN}按回车继续...${RESET}"; read -r || return 1; }
 
-ensure_dirs() { mkdir -p "$SRV_CONF" "$SRV_CONFIGD" "$SRV_CERTS" "$SRV_OUT"; }
+ensure_dirs() { mkdir -p "$SRV_CONF" "$SRV_CONFIGD" "$SRV_CERTS" "$SRV_OUT"; harden_fix_perms "$SRV_ROOT" 2>/dev/null || true; }
 
 # =============================================================
 # 状态
@@ -1546,6 +1549,7 @@ main_menu() {
     # 它只在"本机确实在用 Let's Encrypt 证书"且"定时器缺失或指向旧路径"时
     # 才动手, 其余情况一个字都不输出。
     cert_sync_ensure_timer
+    harden_ensure_all "$SRV_ROOT" 2>/dev/null || true
     ui_banner "catmi.mihomo-core"        # 进入面板打一次, 不跟每轮重画
     local c
     while true; do
@@ -1591,7 +1595,6 @@ main_menu() {
         ui_sec "其他"
         ui_menu 19 "卸载服务端"
         ui_menu 20 "切换到客户端面板 (装/进另一端)"
-        ui_menu 21 "WARP 管理 (标记/域名/落地/fail-open)"
         ui_menu  0 "退出"
         echo >&2
         ui_rule
@@ -1627,7 +1630,6 @@ main_menu() {
             18) sys_info ;;
             19) uninstall_service ;;
             20) switch_side "$SRV_ROOT" server ;;
-            21) SRV_ROOT="$SRV_ROOT" SRV_BIN="$SRV_BIN" SRV_SERVICE="$SRV_SERVICE" python3 "$HERE/mihomo_cli.py" warp menu ;;
             0|q|Q) exit 0 ;;
             *)  ui_invalid "$c" ;;
         esac

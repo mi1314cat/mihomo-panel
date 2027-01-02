@@ -63,6 +63,7 @@
 # 覆盖不到它, 定时器会一直跑一份再也不会被更新的旧脚本。
 # =============================================================
 set -uo pipefail
+umask 077
 
 SRV_ROOT="${SRV_ROOT:-/root/catmi/mihomo}"
 SRC="${CERT_SYNC_SRC:-/etc/letsencrypt/live}"
@@ -273,8 +274,8 @@ main() {
         fi
 
         # 源本身就快过期了 → 提示第三方保活脚本可能失败了
-        if ! openssl x509 -in "$src_cert" -noout -checkend $((7*86400)) >/dev/null 2>&1; then
-            warn "  ⚠ $dom 源证书 7 天内到期: $(openssl x509 -in "$src_cert" -noout -enddate 2>/dev/null | cut -d= -f2)"
+        if ! openssl x509 -in "$src_cert" -noout -checkend $((30*86400)) >/dev/null 2>&1; then
+            warn "  ⚠ $dom 源证书 30 天内到期: $(openssl x509 -in "$src_cert" -noout -enddate 2>/dev/null | cut -d= -f2)"
             warn "     第三方保活脚本 (/root/auto_cert_renewal.sh) 可能又失败了"
         fi
 
@@ -295,8 +296,12 @@ main() {
         if ! cp -f "$src_cert" "$ct" 2>/dev/null || ! cp -f "$src_key" "$kt" 2>/dev/null; then
             bad "  ✗ $(basename "$cert") 复制失败"; rm -f "$ct" "$kt"; REPORT+=("fail|$cert"); continue
         fi
-        chmod 644 "$ct" 2>/dev/null || true
+        chmod 600 "$ct" 2>/dev/null || true
         chmod 600 "$kt" 2>/dev/null || true
+        # 降权运行用户要能读证书副本 (属主校正, 用户不存在则跳过)
+        if id "${HARDEN_USER:-catmi-mihomo}" >/dev/null 2>&1; then
+            chown "${HARDEN_USER:-catmi-mihomo}" "$ct" "$kt" 2>/dev/null || true
+        fi
         if ! cert_key_match "$ct" "$kt"; then
             bad "  ✗ $(basename "$cert") 源证书与私钥不配对, 已放弃 (保留原文件)"
             rm -f "$ct" "$kt"; REPORT+=("fail|$cert"); continue
